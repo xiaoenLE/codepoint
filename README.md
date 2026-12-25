@@ -1,6 +1,6 @@
 # 码点助手（CodePoint）2.0
 
-Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.17**，源码位于 [`CodePointRust`](CodePointRust)（独立 Rust 项目；`rust-app` 为拆分前的历史源码）。
+Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.18**，源码位于 [`CodePointRust`](CodePointRust)（独立 Rust 项目；`rust-app` 为拆分前的历史源码）。
 2.0 是纯 Rust 实现，运行时只依赖 Win32、WinHTTP 和 Windows OCR，**不需要 Python**。
 1.x（Python + tkinter）已归档，见 [README-1x.md](README-1x.md)。
 
@@ -62,11 +62,11 @@ Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.17**，源码位于 
 ### 2.4 命令行参数
 
 ```powershell
-.\CodePoint-2.0.17-Portable-x64.exe --minimized          # 启动后直接收进托盘
-.\CodePoint-2.0.17-Portable-x64.exe --autostart          # 开机自启（按配置决定是否隐藏）
-.\CodePoint-2.0.17-Portable-x64.exe --config D:\cfg      # 指定配置目录
-.\CodePoint-2.0.17-Portable-x64.exe --selftest           # 不挂钩子、不开界面，自检退出码 0 为通过
-.\CodePoint-2.0.17-Portable-x64.exe --preview            # 仅预览界面（不注册钩子/热键）
+.\CodePoint-2.0.18-Portable-x64.exe --minimized          # 启动后直接收进托盘
+.\CodePoint-2.0.18-Portable-x64.exe --autostart          # 开机自启（按配置决定是否隐藏）
+.\CodePoint-2.0.18-Portable-x64.exe --config D:\cfg      # 指定配置目录
+.\CodePoint-2.0.18-Portable-x64.exe --selftest           # 不挂钩子、不开界面，自检退出码 0 为通过
+.\CodePoint-2.0.18-Portable-x64.exe --preview            # 仅预览界面（不注册钩子/热键）
 ```
 
 ---
@@ -142,7 +142,7 @@ cargo test --release --locked --manifest-path CodePointRust/Cargo.toml
 ```
 codepoint/
 ├── CodePointRust/              ★ 2.0 全 Rust 版（主线，独立项目）
-│   ├── Cargo.toml / Cargo.lock Rust 依赖与版本（当前 2.0.17）
+│   ├── Cargo.toml / Cargo.lock Rust 依赖与版本（当前 2.0.18）
 │   ├── build.rs                Windows 资源（图标 / 版本信息）
 │   ├── README.md               2.0 构建与使用、各版本变更记录
 │   ├── defaults.json           默认配置

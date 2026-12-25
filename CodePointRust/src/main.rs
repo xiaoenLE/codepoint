@@ -12,6 +12,7 @@ mod rapidocr;
 mod screenshot;
 mod surface;
 mod translate;
+mod update;
 mod win;
 
 mod panel;
@@ -75,6 +76,7 @@ enum Event {
     Normalize(Focus),
     QuickHint,
     ConnectionTest(Result<String, String>),
+    Update(bool, Result<update::Latest, String>),
     InsertionFailed,
     PasteFailed(clipboard::PasteError),
 }
@@ -591,6 +593,92 @@ pub fn test_connection() {
         };
         post(&worker, Event::ConnectionTest(result));
     });
+}
+pub fn check_update(manual: bool) {
+    let Some(worker) = worker() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let result = update::fetch();
+        post(&worker, Event::Update(manual, result));
+    });
+}
+unsafe fn save_ignored_update(tag: &str) {
+    let Some(mut s) = settings() else {
+        return;
+    };
+    if s.text("ignored_update") == tag {
+        return;
+    }
+    s.set("ignored_update", serde_json::json!(tag));
+    if apply_settings(s).is_ok() {
+        dashboard::external_update();
+    }
+}
+unsafe fn handle_update(manual: bool, result: Result<update::Latest, String>) {
+    match result {
+        Ok(latest) if latest.newer => {
+            let ignored = with_settings(|s| s.text("ignored_update").trim().to_owned())
+                .unwrap_or_default();
+            let was_ignored = ignored == latest.tag;
+            if !manual && was_ignored {
+                return;
+            }
+            let text = format!(
+                "发现新版本 {}（当前 {}）。\n\n是(Y)：打开发布页下载新版\n否(N)：忽略此版本，不再提示\n取消：稍后再说",
+                latest.tag,
+                update::current()
+            );
+            match owner_box(
+                host(),
+                "发现新版本",
+                &text,
+                MB_YESNOCANCEL | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
+            ) {
+                IDYES => {
+                    if was_ignored {
+                        save_ignored_update("");
+                    }
+                    ShellExecuteW(
+                        host(),
+                        w!("open"),
+                        wide(&latest.url).as_ptr(),
+                        null(),
+                        null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                IDNO => save_ignored_update(&latest.tag),
+                _ => {}
+            }
+        }
+        Ok(latest) => {
+            if manual {
+                let text = format!(
+                    "当前已是最新版本 {}（GitHub 最新发布 {}）。",
+                    update::current(),
+                    latest.tag
+                );
+                owner_box(
+                    host(),
+                    "检查更新",
+                    &text,
+                    MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+                );
+            }
+        }
+        Err(error) => {
+            if manual {
+                let text = format!("检查更新失败：{error}");
+                owner_box(
+                    host(),
+                    "检查更新",
+                    &text,
+                    MB_OK | MB_ICONWARNING | MB_TOPMOST,
+                );
+            }
+        }
+    }
 }
 pub fn quick_hint() {
     if let Some(worker) = worker() {
@@ -1208,6 +1296,7 @@ unsafe fn drain() {
             }
             Event::QuickHint => completion_card::refresh(),
             Event::ConnectionTest(result) => dashboard::connection_result(result),
+            Event::Update(manual, result) => handle_update(manual, result),
         }
     }
 }
@@ -1555,6 +1644,9 @@ unsafe fn run(args: &[String]) -> i32 {
         SetTimer(hwnd, 1, 3000, None);
         SetTimer(hwnd, 2, 3000, None);
         tray(true);
+    }
+    if !standalone && with_settings(|s| s.on("check_update")).unwrap_or(false) {
+        check_update(false);
     }
     let minimized = args.iter().any(|a| a == "--minimized")
         || args.iter().any(|a| a == "--autostart")

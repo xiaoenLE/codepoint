@@ -283,6 +283,15 @@ pub(crate) fn request_bytes(
     parse_response(&response)
 }
 
+pub(crate) fn request_raw(url: Url, headers: &str, timeout: i32) -> Result<Vec<u8>, String> {
+    let mut response = Vec::new();
+    receive(url, headers, None, timeout, |_, bytes| {
+        response.extend_from_slice(bytes);
+        Ok(true)
+    })?;
+    Ok(response)
+}
+
 fn header(value: &str) -> Result<&str, String> {
     let value = value.trim();
     if value.is_empty() || value.contains(['\r', '\n', '\0']) {

@@ -103,6 +103,7 @@ const GENERAL: &[Field] = &[
     Field("enable_auto_startup", "开机启动", Kind::Check),
     Field("start_hidden", "启动时收进托盘", Kind::Check),
     Field("minimize_to_tray", "关闭窗口时收进托盘", Kind::Check),
+    Field("check_update", "启动时检查更新", Kind::Check),
     Field("global_enabled", "启用码点助手", Kind::Check),
 ];
 const OCR_LABELS: &[&str] = &[
@@ -337,6 +338,7 @@ const CLEAR_HISTORY: u16 = 219;
 const OPEN_FOLDER: u16 = 220;
 const COMPLETION_STYLE: u16 = 221;
 const COMPLETION_BACK: u16 = 222;
+const CHECK_UPDATE: u16 = 223;
 const APPLY_CONTROL: u32 = WM_APP + 81;
 const REFRESH_FIELDS: u32 = WM_APP + 82;
 const INVALIDATE_TABLE: u32 = WM_APP + 84;
@@ -1314,6 +1316,20 @@ unsafe fn paint_dashboard(d: &mut Dashboard, dc: HDC, r: RECT) {
                 label(dc,d.r(x+20,y,span-45,27),heading,d.fonts.strong,INK,DT_VCENTER|DT_SINGLELINE);
                 label(dc,d.r(x+20,y+33,span-45,42),body,d.fonts.body,MUTED,DT_WORDBREAK);
             }
+            button(d, dc, CHECK_UPDATE, d.r(x, 552, 118, 32), "检查更新", false);
+            let ignored = d.settings.text("ignored_update").trim().to_owned();
+            let mut note = format!("当前版本 {}", env!("CARGO_PKG_VERSION"));
+            if !ignored.is_empty() {
+                note.push_str(&format!(" · 已忽略 {ignored}（点「检查更新」可重新选择）"));
+            }
+            label(
+                dc,
+                d.r(x + 130, 552, span - 140, 32),
+                &note,
+                d.fonts.small,
+                MUTED,
+                DT_SINGLELINE | DT_VCENTER,
+            );
         }
         _ => {
             if let Some(split) = d.preference_split() {
@@ -2198,6 +2214,7 @@ unsafe fn command(hwnd: HWND, id: u16) {
     }
     match id {
         HOME_HISTORY => crate::history_from_settings(),
+        CHECK_UPDATE => crate::check_update(true),
         HOME_SNIP => {
             ShowWindow(hwnd, SW_HIDE);
             DwmFlush();

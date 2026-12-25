@@ -15,6 +15,8 @@
   "baidu_secret_key": "",
   "enable_auto_startup": true,
   "start_hidden": true,
+  "check_update": true,
+  "ignored_update": "",
   "punctuation_rules": [
     {
       "fullwidth": "，",
