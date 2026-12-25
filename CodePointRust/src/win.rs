@@ -3,6 +3,7 @@ use std::{
     mem::{size_of, zeroed},
     path::PathBuf,
     ptr::{null, null_mut},
+    time::Duration,
 };
 use windows_sys::{
     core::w,
@@ -254,18 +255,84 @@ fn key_event(vk: u16, scan: u16, flags: u32) -> INPUT {
         },
     }
 }
+unsafe fn send_input(events: &[INPUT]) -> bool {
+    !events.is_empty()
+        && SendInput(
+            events.len() as u32,
+            events.as_ptr(),
+            size_of::<INPUT>() as i32,
+        ) == events.len() as u32
+}
+
+// 把同一个键的多次按下合进一次 SendInput，Windows 会把它们当成键盘自动重复
+// 合并掉，目标程序只认到其中一次（退格 3 次只删掉 2 个字符就是这个原因）。
+// 同一个键的每次按下必须单独调用 SendInput。
+unsafe fn key_press(vk: u16) -> bool {
+    send_input(&[vk_event(vk, 0), vk_event(vk, KEYEVENTF_KEYUP)])
+}
+
+// 带上虚拟键对应的扫描码：Win11 的新版记事本、WinUI / Electron 等 TSF 应用
+// 会依赖扫描码识别组合键，只有 wVk 没有扫描码的 Ctrl 事件容易被当成没按下。
+unsafe fn vk_event(vk: u16, flags: u32) -> INPUT {
+    key_event(vk, MapVirtualKeyW(vk as u32, 0) as u16, flags)
+}
+
+// 所有修饰键之一仍处于按下状态时，Ctrl+V 会被拼成 Ctrl+Shift+V / Ctrl+Alt+V，
+// 甚至把 V 当成普通字符打出来。粘贴前必须确认修饰键全部抬起。
+pub unsafe fn modifiers_down() -> bool {
+    [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(|key| key_down(key))
+}
+
+// 只发 key-up 可能被系统丢掉；Ctrl/Shift 这类单独按没有副作用的键，
+// 补一对 down+up 才能把“残留在按下”的状态真正抬起来。
+// Alt/Win 单独按下会打开菜单或开始菜单，永远只发 key-up。
+unsafe fn release_modifier(vk: u16) -> bool {
+    for attempt in 0..3 {
+        if send_input(&[vk_event(vk, KEYEVENTF_KEYUP)]) {
+            return true;
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if matches!(
+        vk,
+        VK_CONTROL | VK_SHIFT | VK_LCONTROL | VK_RCONTROL | VK_LSHIFT | VK_RSHIFT
+    ) {
+        let _ = send_input(&[vk_event(vk, 0)]);
+        let _ = send_input(&[vk_event(vk, KEYEVENTF_KEYUP)]);
+    }
+    false
+}
+
+pub unsafe fn send_backspaces(count: usize) -> bool {
+    let mut ok = true;
+    for index in 0..count {
+        ok &= key_press(VK_BACK);
+        if index + 1 < count {
+            // 每次退格之间留出处理时间，Win11 输入法/编辑框才不会把连续退格合并。
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    ok
+}
+
 pub unsafe fn ctrl_key(key: u16) -> bool {
-    let events = [
-        key_event(VK_CONTROL, 0, 0),
-        key_event(key, 0, 0),
-        key_event(key, 0, KEYEVENTF_KEYUP),
-        key_event(VK_CONTROL, 0, KEYEVENTF_KEYUP),
-    ];
-    SendInput(
-        events.len() as u32,
-        events.as_ptr(),
-        size_of::<INPUT>() as i32,
-    ) == events.len() as u32
+    // 四步必须分四次 SendInput：合批时 Windows 会把同类按键当自动重复合并，
+    // Ctrl 变成“没按下”，Ctrl+V 就会在目标程序里落下一个字面量 V。
+    if !send_input(&[vk_event(VK_CONTROL, 0)]) {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(10));
+    let down = send_input(&[vk_event(key, 0)]);
+    std::thread::sleep(Duration::from_millis(8));
+    let up = send_input(&[vk_event(key, KEYEVENTF_KEYUP)]);
+    std::thread::sleep(Duration::from_millis(6));
+    // 即使中途失败也要抬起 Ctrl，否则 Ctrl 卡在按下状态，后续热键全部失效。
+    let released = release_modifier(VK_CONTROL);
+    down && up && released
 }
 pub unsafe fn process_image_path(pid: u32) -> Option<String> {
     use windows_sys::Win32::System::Threading::*;
@@ -280,65 +347,89 @@ pub unsafe fn process_image_path(pid: u32) -> Option<String> {
     ok.then(|| String::from_utf16_lossy(&path[..count as usize]))
 }
 
-fn removal_keys(backspaces: usize, preserve_shift: bool) -> Vec<INPUT> {
-    let mut events = Vec::new();
-    if preserve_shift {
-        // Tell the IME that Shift was part of a combination.
-        events.extend([key_event(0xe8, 0, 0), key_event(0xe8, 0, KEYEVENTF_KEYUP)]);
-    }
-    for _ in 0..backspaces {
-        events.extend([
-            key_event(VK_BACK, 0, 0),
-            key_event(VK_BACK, 0, KEYEVENTF_KEYUP),
-        ]);
-    }
-    events
-}
-
 pub unsafe fn ime_shift_guard() {
-    let events = removal_keys(0, true);
-    SendInput(
-        events.len() as u32,
-        events.as_ptr(),
-        size_of::<INPUT>() as i32,
-    );
+    // 告诉输入法“这次 Shift 是组合键，不是单击”，避免吞掉 Shift+符号后
+    // 输入法把 Shift 当单击而切换中英文。必须在 Shift 物理抬起之前发出。
+    send_input(&[key_event(0xe8, 0, 0), key_event(0xe8, 0, KEYEVENTF_KEYUP)]);
 }
 
-pub unsafe fn paste_keys(backspaces: usize) -> bool {
-    let mut events = removal_keys(backspaces, false);
-    events.extend([
-        key_event(VK_CONTROL, 0, 0),
-        key_event(b'V' as u16, 0, 0),
-        key_event(b'V' as u16, 0, KEYEVENTF_KEYUP),
-        key_event(VK_CONTROL, 0, KEYEVENTF_KEYUP),
-    ]);
-    SendInput(
-        events.len() as u32,
-        events.as_ptr(),
-        size_of::<INPUT>() as i32,
-    ) == events.len() as u32
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteKeys {
+    /// 退格与 Ctrl+V 全部发送成功。
+    Sent,
+    /// 一个按键都没有发出去（修饰键还按着），可以安全地退回逐字符输入。
+    NotSent,
+    /// 已经退了一部分格或按下了 V，结果不完整，只报告不再重试。
+    Partial,
+}
+
+pub unsafe fn paste_keys(backspaces: usize) -> PasteKeys {
+    if modifiers_down() {
+        return PasteKeys::NotSent;
+    }
+    let mut deleted = 0;
+    for _ in 0..backspaces {
+        if !key_press(VK_BACK) {
+            return if deleted == 0 {
+                PasteKeys::NotSent
+            } else {
+                PasteKeys::Partial
+            };
+        }
+        deleted += 1;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if backspaces > 0 {
+        std::thread::sleep(Duration::from_millis(6));
+    }
+    if ctrl_key(b'V' as u16) {
+        PasteKeys::Sent
+    } else {
+        PasteKeys::Partial
+    }
 }
 
 pub unsafe fn type_keys(value: &str, backspaces: usize, preserve_shift: bool) -> bool {
-    let mut events = removal_keys(backspaces, preserve_shift);
-    for ch in value.replace("\r\n", "\n").encode_utf16() {
+    if preserve_shift {
+        ime_shift_guard();
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    if backspaces > 0 {
+        if !send_backspaces(backspaces) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let mut ok = true;
+    // 一次塞太多字符时 Win11 编辑器会丢字，拆成小批（每次 8 个字符）并留出处理时间。
+    let mut batch: Vec<INPUT> = Vec::new();
+    let value = value.replace("\r\n", "\n").replace('\r', "\n");
+    for ch in value.encode_utf16() {
         if ch == 10 || ch == 9 {
+            if !batch.is_empty() {
+                ok &= send_input(&batch);
+                batch.clear();
+                std::thread::sleep(Duration::from_millis(2));
+            }
             let key = if ch == 10 { VK_RETURN } else { VK_TAB };
-            events.extend([key_event(key, 0, 0), key_event(key, 0, KEYEVENTF_KEYUP)]);
+            ok &= key_press(key);
+            std::thread::sleep(Duration::from_millis(4));
         } else {
-            events.extend([
+            batch.extend([
                 key_event(0, ch, KEYEVENTF_UNICODE),
                 key_event(0, ch, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
             ]);
+            if batch.len() >= 16 {
+                ok &= send_input(&batch);
+                batch.clear();
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
     }
-    events.chunks(256).all(|chunk| {
-        SendInput(
-            chunk.len() as u32,
-            chunk.as_ptr(),
-            size_of::<INPUT>() as i32,
-        ) == chunk.len() as u32
-    })
+    if !batch.is_empty() {
+        ok &= send_input(&batch);
+    }
+    ok
 }
 pub fn hwnd(raw: usize) -> HWND {
     raw as *mut c_void

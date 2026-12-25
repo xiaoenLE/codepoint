@@ -1279,7 +1279,13 @@ unsafe fn drain() {
                     }
                     if let Some(value) = normalized {
                         if let Err(error) = clipboard::paste_text(owner, origin, &value, 0, false) {
-                            post(&worker, Event::PasteFailed(error));
+                            // 规范化粘贴失败时退回普通粘贴，用户按下的 Ctrl+V 不会白按。
+                            let fallback = !matches!(error, clipboard::PasteError::FocusChanged)
+                                && input::focus() == origin
+                                && ctrl_key(b'V' as u16);
+                            if !fallback && !matches!(error, clipboard::PasteError::FocusChanged) {
+                                post(&worker, Event::PasteFailed(error));
+                            }
                         }
                     } else if !ctrl_key(b'V' as u16) {
                         post(&worker, Event::InsertionFailed);

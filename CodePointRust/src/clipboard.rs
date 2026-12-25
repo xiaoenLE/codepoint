@@ -518,7 +518,7 @@ pub fn temporary() -> bool {
 struct Temporary;
 impl Temporary {
     unsafe fn claim(origin: crate::input::Focus) -> Result<Self, PasteError> {
-        let deadline = Instant::now() + Duration::from_millis(650);
+        let deadline = Instant::now() + Duration::from_millis(250);
         while crate::input::focus() == origin {
             if TEMPORARY
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -574,6 +574,26 @@ unsafe fn wait_for_clipboard(owner: HWND, limit: Duration) -> Option<Open> {
     }
 }
 
+// 剪贴板粘贴链路不可用（被别的程序占用、内容无法备份、修饰键没松开等）时，
+// 退回逐字符输入。Unicode 注入不依赖剪贴板和组合键，内容仍然能落进目标窗口，
+// 不会出现“快捷键被吞掉却什么都没写进去”的异常。
+unsafe fn type_fallback(
+    origin: crate::input::Focus,
+    value: &str,
+    erase: usize,
+    preserve_shift: bool,
+    failure: PasteError,
+) -> Result<(), PasteError> {
+    if crate::input::focus() != origin {
+        return Err(PasteError::FocusChanged);
+    }
+    if crate::win::type_keys(value, erase, preserve_shift) {
+        Ok(())
+    } else {
+        Err(failure)
+    }
+}
+
 pub unsafe fn paste_text(
     owner: HWND,
     origin: crate::input::Focus,
@@ -588,40 +608,75 @@ pub unsafe fn paste_text(
     if preserve_shift && crate::win::key_down(0x10) {
         crate::win::ime_shift_guard();
     }
-    let release = Instant::now() + Duration::from_millis(650);
-    while [0x10, 0x11, 0x12, 0x5b, 0x5c]
-        .into_iter()
-        .any(|key| crate::win::key_down(key))
-    {
+    // 等物理修饰键松开，但不再死等 650ms：超时就放弃 Ctrl+V 改用逐字符输入，
+    // 免得用户一直按着 Shift 时补全被拖到超时后直接丢失。
+    let release = Instant::now() + Duration::from_millis(180);
+    while crate::win::modifiers_down() {
         if !focused() {
             return Err(PasteError::FocusChanged);
         }
         if Instant::now() >= release {
-            return Err(PasteError::SendFailed);
+            return type_fallback(origin, value, erase, preserve_shift, PasteError::SendFailed);
         }
         std::thread::sleep(Duration::from_millis(8));
     }
 
-    let _temporary = Temporary::claim(origin)?;
+    let _temporary = match Temporary::claim(origin) {
+        Ok(guard) => guard,
+        Err(PasteError::Busy) => {
+            return type_fallback(origin, value, erase, preserve_shift, PasteError::Busy)
+        }
+        Err(error) => return Err(error),
+    };
     let marker = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+    // Windows 10/11 的剪贴板历史与云同步会读取这两个标记；写入 0 让这段临时
+    // 补全文本既不进 Win+V 历史，也不上传云端，减少被系统剪贴板功能改写的可能。
+    let history_block = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+    let cloud_block = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
     if marker == 0 {
-        return Err(PasteError::CannotBackup);
+        return type_fallback(origin, value, erase, preserve_shift, PasteError::CannotBackup);
     }
     static SERIAL: AtomicU32 = AtomicU32::new(0);
     let token = SERIAL.fetch_add(1, Ordering::Relaxed).to_le_bytes();
     let plain = value.replace("\r\n", "\n").replace('\n', "\r\n");
-    let mut paste = [
-        Payload::from_entry(&Entry::text(&plain)).ok_or(PasteError::CannotBackup)?,
-        Payload::from_entry(&Entry {
+    let zero = [0u8; 4];
+    let mut entries = vec![
+        Entry::text(&plain),
+        Entry {
             format: marker,
             data: token.to_vec().into(),
-        })
-        .ok_or(PasteError::CannotBackup)?,
+        },
     ];
+    if history_block != 0 {
+        entries.push(Entry {
+            format: history_block,
+            data: zero.to_vec().into(),
+        });
+    }
+    if cloud_block != 0 {
+        entries.push(Entry {
+            format: cloud_block,
+            data: zero.to_vec().into(),
+        });
+    }
+    let mut paste = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        match Payload::from_entry(entry) {
+            Some(payload) => paste.push(payload),
+            None => {
+                return type_fallback(origin, value, erase, preserve_shift, PasteError::CannotBackup)
+            }
+        }
+    }
 
     let mut previous = {
-        let open = wait_for_clipboard(owner, Duration::from_millis(350)).ok_or(PasteError::Busy)?;
-        let mut snapshot = open.snapshot_for_paste().ok_or(PasteError::CannotBackup)?;
+        let open = match wait_for_clipboard(owner, Duration::from_millis(350)) {
+            Some(open) => open,
+            None => return type_fallback(origin, value, erase, preserve_shift, PasteError::Busy),
+        };
+        let Some(mut snapshot) = open.snapshot_for_paste() else {
+            return type_fallback(origin, value, erase, preserve_shift, PasteError::CannotBackup);
+        };
         if !focused() {
             return Err(PasteError::FocusChanged);
         }
@@ -631,9 +686,11 @@ pub unsafe fn paste_text(
                 if open.replace(&mut snapshot) != Some(true) {
                     return Err(PasteError::RestoreFailed);
                 }
-                return Err(PasteError::SendFailed);
+                return type_fallback(origin, value, erase, preserve_shift, PasteError::SendFailed);
             }
-            None => return Err(PasteError::SendFailed),
+            None => {
+                return type_fallback(origin, value, erase, preserve_shift, PasteError::SendFailed)
+            }
         }
         snapshot
     };
@@ -646,19 +703,39 @@ pub unsafe fn paste_text(
         let open = wait_for_clipboard(owner, Duration::from_millis(350));
         open.is_some_and(|_open| is_ours())
     };
+    let mut fallback = false;
     let result = if !focused() {
         Err(PasteError::FocusChanged)
-    } else if !can_paste || !crate::win::paste_keys(erase) {
+    } else if !can_paste {
+        // 剪贴板在写入后被别的程序改写：不要发退格/Ctrl+V，恢复交给后面的清理逻辑。
+        fallback = true;
         Err(PasteError::SendFailed)
     } else {
-        std::thread::sleep(Duration::from_millis(200));
-        Ok(())
+        match crate::win::paste_keys(erase) {
+            crate::win::PasteKeys::Sent => {
+                // 给 Win11 记事本、WinUI / Electron 这类异步读取剪贴板的程序留足时间，
+                // 恢复太快会读到旧剪贴板或粘贴失败。
+                std::thread::sleep(Duration::from_millis(320));
+                Ok(())
+            }
+            crate::win::PasteKeys::NotSent => {
+                fallback = true;
+                Err(PasteError::SendFailed)
+            }
+            crate::win::PasteKeys::Partial => Err(PasteError::SendFailed),
+        }
     };
-    let open =
-        wait_for_clipboard(owner, Duration::from_millis(900)).ok_or(PasteError::RestoreFailed)?;
-    // The token survives synthesized format reads, but is lost on any new copy.
-    if is_ours() && open.replace(&mut previous) != Some(true) {
+    // 先校验剪贴板还是我们写入的临时内容，再恢复原内容；如果期间用户又复制了
+    // 新内容（token 已消失），绝不覆盖，避免“粘贴补全把用户刚复制的东西冲掉”。
+    let restored = match wait_for_clipboard(owner, Duration::from_millis(900)) {
+        Some(open) => !is_ours() || open.replace(&mut previous) == Some(true),
+        None => !is_ours(),
+    };
+    if !restored {
         return Err(PasteError::RestoreFailed);
+    }
+    if fallback && focused() {
+        return type_fallback(origin, value, erase, preserve_shift, PasteError::SendFailed);
     }
     result
 }

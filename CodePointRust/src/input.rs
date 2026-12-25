@@ -506,6 +506,11 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             return typing.swallowed.remove(&key_id);
         }
         let target = focus();
+        // 菜单模式/焦点瞬态取不到前台窗口时，不要把它当成“切换了窗口”而清空
+        // 已经敲进去的触发串，否则 /// 这类连续触发会时好时坏。
+        if target.window == 0 {
+            return false;
+        }
         if target != typing.target {
             typing.target = target;
             typing.buffer.clear();
@@ -615,7 +620,7 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             let rule = punctuation_rule(settings, ch, packet);
             let guard = settings.on("smart_guard_compose");
             let ime = if rule.is_some() || guard && settings.on("quick_action_enabled") {
-                ime_state(control, guard)
+                ime_state(target, guard)
             } else {
                 ImeState::default()
             };
@@ -650,20 +655,25 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         {
                             continue;
                         }
-                        if single && trigger.chars().count() == 1 && trigger.starts_with(effective)
-                            || !single && matches_trigger(&typing.buffer, trigger)
-                        {
+                        let single_match = single
+                            && trigger.chars().count() == 1
+                            && trigger.chars().next() == Some(effective);
+                        if single_match || !single && matches_trigger(&typing.buffer, trigger) {
                             best = Some((trigger, content, single));
                         }
                     }
                     if let Some((trigger, content, single)) = best {
                         if single {
+                            let shift = key_down(VK_SHIFT);
+                            if shift {
+                                crate::win::ime_shift_guard();
+                            }
                             crate::completion_later(
                                 target,
                                 expand(content),
                                 0,
                                 settings.text("ai_insert_mode") == "paste",
-                                key_down(VK_SHIFT),
+                                shift,
                             );
                             typing.buffer.clear();
                             typing.swallowed.insert(key_id);
@@ -682,7 +692,13 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
             }
             if let Some(value) = replacement {
-                crate::replace_key_later(target, value.to_owned(), key_down(VK_SHIFT));
+                let shift = key_down(VK_SHIFT);
+                // 守卫键必须趁 Shift 还按着立刻发给输入法；放到异步线程里
+                // 等 Shift 抬起后再发就晚了，输入法已经把 Shift 当单击切了中英文。
+                if shift {
+                    crate::win::ime_shift_guard();
+                }
+                crate::replace_key_later(target, value.to_owned(), shift);
                 typing.swallowed.insert(key_id);
                 return true;
             }
@@ -700,38 +716,86 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
 struct ImeState {
     open: Option<bool>,
     cjk: bool,
+    layout_cjk: bool,
     composing: bool,
 }
 
 impl ImeState {
     fn replace(&self, require_ime: bool) -> bool {
+        // 键盘布局本身就是中日韩输入法时，规则命中的标点一律换成半角：
+        // 即使 IMM 状态在 Win11 的 TSF 应用里读不准（报成“未打开/非中文”），
+        // 注入半角的结果也和输入法自己打出的半角一致，不会误伤。
+        if self.cjk || self.layout_cjk {
+            return true;
+        }
         if require_ime {
-            self.cjk
+            false
         } else {
             self.open != Some(false)
         }
     }
 }
 
-unsafe fn ime_state(control: HWND, guard: bool) -> ImeState {
-    let context = ImmGetContext(control);
-    if context.is_null() {
-        return ImeState::default();
+unsafe fn layout_is_cjk(target: Focus) -> bool {
+    let thread = GetWindowThreadProcessId(crate::win::hwnd(target.window), null_mut());
+    let layout = GetKeyboardLayout(thread) as usize as u32;
+    matches!(layout & 0x3ff, 0x04 | 0x11 | 0x12)
+}
+
+unsafe fn ime_state(target: Focus, guard: bool) -> ImeState {
+    // 输入法上下文按线程挂在焦点窗口上。Win11 的新版记事本、WinUI / Electron
+    // 等 TSF 应用里，子控件的 ImmGetContext 经常拿不到上下文或状态不准，
+    // 所以把焦点控件、前台窗口逐个问一遍，任一窗口报告中文态就算中文态。
+    let layout_cjk = layout_is_cjk(target);
+    let mut seen = [0usize; 3];
+    let mut any_context = false;
+    let mut open = false;
+    let mut cjk = false;
+    let mut composing = false;
+    for (index, raw) in [target.control, target.window, GetForegroundWindow() as usize]
+        .into_iter()
+        .enumerate()
+    {
+        if raw == 0 || seen[..index].contains(&raw) {
+            continue;
+        }
+        seen[index] = raw;
+        let window = crate::win::hwnd(raw);
+        let context = ImmGetContext(window);
+        if context.is_null() {
+            continue;
+        }
+        any_context = true;
+        let is_open = ImmGetOpenStatus(context) != 0;
+        let mut conversion = 0;
+        let mut sentence = 0;
+        let conversion_ok = ImmGetConversionStatus(context, &mut conversion, &mut sentence) != 0;
+        open |= is_open;
+        cjk |= is_open
+            && conversion_ok
+            && conversion
+                & (IME_CMODE_NATIVE | IME_CMODE_FULLSHAPE | IME_CMODE_SYMBOL | IME_CMODE_KATAKANA)
+                != 0;
+        if guard && ImmGetCompositionStringW(context, GCS_COMPSTR, null_mut(), 0) > 0 {
+            composing = true;
+        }
+        ImmReleaseContext(window, context);
     }
-    let open = ImmGetOpenStatus(context) != 0;
-    let mut conversion = 0;
-    let mut sentence = 0;
-    let cjk = open
-        && ImmGetConversionStatus(context, &mut conversion, &mut sentence) != 0
-        && conversion
-            & (IME_CMODE_NATIVE | IME_CMODE_FULLSHAPE | IME_CMODE_SYMBOL | IME_CMODE_KATAKANA)
-            != 0;
-    let composing = guard && ImmGetCompositionStringW(context, GCS_COMPSTR, null_mut(), 0) > 0;
-    ImmReleaseContext(control, context);
+    if any_context {
+        return ImeState {
+            open: Some(open),
+            cjk,
+            layout_cjk,
+            composing,
+        };
+    }
+    // 所有窗口都拿不到输入法上下文时，靠键盘布局语言兜底判断中文态，
+    // 避免“仅在中文输入法下转换”直接失效。
     ImeState {
-        open: Some(open),
-        cjk,
-        composing,
+        open: None,
+        cjk: false,
+        layout_cjk,
+        composing: false,
     }
 }
 
@@ -1035,5 +1099,12 @@ mod interaction_tests {
         assert!(!closed.replace(false));
         assert!(chinese.replace(false));
         assert!(chinese.replace(true));
+        // 布局本身就是中日韩输入法时，即使 IMM 状态读不到/读偏也照常替换
+        let cjk_layout = ImeState {
+            layout_cjk: true,
+            ..ImeState::default()
+        };
+        assert!(cjk_layout.replace(false));
+        assert!(cjk_layout.replace(true));
     }
 }
