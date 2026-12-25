@@ -1471,7 +1471,14 @@ unsafe fn run(args: &[String]) -> i32 {
     }
     let mut settings = Settings::load(path);
     if !standalone {
-        settings.set("enable_auto_startup", input::autostart_enabled());
+        let autostart = input::autostart_enabled();
+        if autostart {
+            // The portable exe moves between folders and upgrades replace it;
+            // point the Run entry at the copy that is running now so it never
+            // keeps a missing or stale path after a move or upgrade.
+            input::autostart(true);
+        }
+        settings.set("enable_auto_startup", autostart);
     }
     let panel = panel::init_multi(
         panel_event,

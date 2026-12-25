@@ -35,7 +35,13 @@ try {
     Get-Item -LiteralPath $portable | Select-Object FullName, Length
     if (!$PortableOnly) {
         if ($Iscc -eq 'ISCC.exe' -and !(Get-Command $Iscc -CommandType Application -ErrorAction SilentlyContinue)) {
-            $Iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            $Iscc = @(
+                "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe",
+                "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+                "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+                "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if (-not $Iscc) { throw 'Inno Setup 6/7 (ISCC.exe) was not found.' }
         }
         $compiler = (Get-Command $Iscc -CommandType Application).Source
         & $compiler /Qp "/DAppVersion=$version" "/DRustExe=$native" 'build/CodePointRust.iss'
