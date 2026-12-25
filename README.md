@@ -1,6 +1,6 @@
 # 码点助手（CodePoint）2.0
 
-Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.11**，源码位于 [`rust-app`](rust-app)。
+Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.15**，源码位于 [`CodePointRust`](CodePointRust)（独立 Rust 项目；`rust-app` 为拆分前的历史源码）。
 2.0 是纯 Rust 实现，运行时只依赖 Win32、WinHTTP 和 Windows OCR，**不需要 Python**。
 1.x（Python + tkinter）已归档，见 [README-1x.md](README-1x.md)。
 
@@ -20,7 +20,7 @@ Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.11**，源码位于 
 | **剪贴板净化** | 从别处复制来的中文标点，粘贴时换成半角（默认关，可在常规设置里打开） |
 | **剪贴板历史** | 按热键打开列表，查看各程序复制的文本、图片和文件，搜索后双击或回车粘贴；直接粘贴会恢复粘贴前的剪贴板 |
 | **截图与标注** | 拖动框选、双击截全屏；双层工具栏、颜色与线宽、文字字号、移动工具、<kbd>Ctrl+Z</kbd> 撤销、多张钉图同时置顶 |
-| **截图识字** | Windows OCR（默认，系统语言包）、RapidOCR（离线原生引擎）、OCR.Space（云端），在「截图与翻译」中切换 |
+| **截图识字** | Windows OCR（默认，系统语言包）、RapidOCR（离线原生引擎）、OCR.Space（云端），在「截图与翻译」中切换；识字后自动翻译并逐行贴到截图，再点同一按钮撤销贴图 |
 | **划词翻译** | 选中文字后按热键显示原文和译文，可勾选多个引擎并行请求、独立标签页查看 |
 | **AI 补全（可选）** | 选中了就改写，没选中就预测；与快捷补全共用光标旁浮窗，Tab 插入 / Esc 放弃，支持流式返回 |
 | **托盘 + 全局热键** | 一键暂停 / 恢复；关窗口只收进托盘；热键被占用时会在常规设置里显示，释放后自动重试 |
@@ -62,11 +62,11 @@ Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.11**，源码位于 
 ### 2.4 命令行参数
 
 ```powershell
-.\CodePoint-2.0.11-Portable-x64.exe --minimized          # 启动后直接收进托盘
-.\CodePoint-2.0.11-Portable-x64.exe --autostart          # 开机自启（按配置决定是否隐藏）
-.\CodePoint-2.0.11-Portable-x64.exe --config D:\cfg      # 指定配置目录
-.\CodePoint-2.0.11-Portable-x64.exe --selftest           # 不挂钩子、不开界面，自检退出码 0 为通过
-.\CodePoint-2.0.11-Portable-x64.exe --preview            # 仅预览界面（不注册钩子/热键）
+.\CodePoint-2.0.15-Portable-x64.exe --minimized          # 启动后直接收进托盘
+.\CodePoint-2.0.15-Portable-x64.exe --autostart          # 开机自启（按配置决定是否隐藏）
+.\CodePoint-2.0.15-Portable-x64.exe --config D:\cfg      # 指定配置目录
+.\CodePoint-2.0.15-Portable-x64.exe --selftest           # 不挂钩子、不开界面，自检退出码 0 为通过
+.\CodePoint-2.0.15-Portable-x64.exe --preview            # 仅预览界面（不注册钩子/热键）
 ```
 
 ---
@@ -110,30 +110,30 @@ Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.11**，源码位于 
 
 ## 4. 构建与测试
 
-需 **Rust x64 MSVC 工具链**、Visual Studio C++ 构建工具和 Windows SDK；构建安装包另需 **Inno Setup 6**。在项目根目录执行：
+需 **Rust x64 MSVC 工具链**、Visual Studio C++ 构建工具和 Windows SDK；构建安装包另需 **Inno Setup 6**。执行：
 
 ```powershell
-.\tools\build_rust.ps1                       # 便携版 + 安装包
-.\tools\build_rust.ps1 -PortableOnly         # 只构建单文件便携版
-.\tools\build_rust.ps1 -BuildRoot D:\Build   # 指定工具链与缓存目录
+.\CodePointRust\tools\build_rust.ps1                       # 便携版 + 安装包
+.\CodePointRust\tools\build_rust.ps1 -PortableOnly         # 只构建单文件便携版
+.\CodePointRust\tools\build_rust.ps1 -BuildRoot D:\Build   # 指定工具链与缓存目录
 ```
 
-脚本默认使用 `D:\CodePointBuild` 作为 Rust 工具链、依赖缓存和构建目录；首次打包会下载并校验 RapidOCRLite 组件。构建前会校验 `rust-app/Cargo.toml`、`codepoint/__init__.py` 与 `build/version_info.txt` 三处版本号一致（见 [AGENTS.md](AGENTS.md)）。
+脚本默认使用 `D:\CodePointBuild` 作为 Rust 工具链、依赖缓存和构建目录；首次打包会下载并校验 RapidOCRLite 组件。`CodePointRust` 独立项目的版本号在 `CodePointRust/Cargo.toml`，发布新版时同步 `codepoint/__init__.py` 与 `build/version_info.txt`（见 [AGENTS.md](AGENTS.md)）。
 
-产物输出到 `dist\`：
+产物输出到 `CodePointRust\dist\`：
 - `CodePoint-<版本>-Portable-x64.exe`
 - `CodePoint-<版本>-Setup-x64.exe`
 
 测试与自检：
 
 ```powershell
-cargo test --release --locked --manifest-path rust-app/Cargo.toml
+cargo test --release --locked --manifest-path CodePointRust/Cargo.toml
 .\CodePoint-<版本>-Portable-x64.exe --selftest
 ```
 
 可执行文件的 `--selftest` 验证原生窗口装配；Rust 截图测试用内置生成图像检查裁剪像素、PNG 编码和本机 OCR。
 
-版本变更明细见 [rust-app/README.md](rust-app/README.md)。
+版本变更明细见 [CodePointRust/README.md](CodePointRust/README.md)。
 
 ---
 
@@ -141,10 +141,17 @@ cargo test --release --locked --manifest-path rust-app/Cargo.toml
 
 ```
 codepoint/
-├── rust-app/                   ★ 2.0 全 Rust 版（主线）
-│   ├── Cargo.toml / Cargo.lock Rust 依赖与版本（当前 2.0.11）
+├── CodePointRust/              ★ 2.0 全 Rust 版（主线，独立项目）
+│   ├── Cargo.toml / Cargo.lock Rust 依赖与版本（当前 2.0.15）
 │   ├── build.rs                Windows 资源（图标 / 版本信息）
 │   ├── README.md               2.0 构建与使用、各版本变更记录
+│   ├── defaults.json           默认配置
+│   ├── build/
+│   │   ├── CodePointRust.iss   2.0 Inno Setup 安装包脚本
+│   │   └── icon.ico            应用图标
+│   ├── tools/
+│   │   ├── build_rust.ps1      2.0 一键构建便携版与安装包
+│   │   └── prepare_rapidocr.ps1  准备 RapidOCRLite 与 PP-OCRv6 tiny 模型
 │   └── src/
 │       ├── main.rs             入口、窗口消息循环、托盘、热键与事件分发
 │       ├── dashboard.rs        工作台与各设置页 UI
@@ -157,15 +164,14 @@ codepoint/
 │       ├── translate.rs / translate/web.rs  翻译引擎与网页接口
 │       ├── ocr_space.rs        OCR.Space 云端识别
 │       ├── rapidocr.rs         RapidOCRLite 原生离线识别
+│       ├── panel.rs            翻译面板（原 native/translation.rs 内联）
 │       ├── config.rs           配置读写、1.x 迁移、DPAPI 密钥、导入导出
 │       └── win.rs              Win32 辅助封装
+├── rust-app/                   拆分前的 2.0 Rust 源码副本（历史保留）
 ├── native/                     原生翻译桥接模块（1.x 兼容用）
-├── tools/
-│   ├── build_rust.ps1          2.0 一键构建便携版与安装包
-│   ├── prepare_rapidocr.ps1    准备 RapidOCRLite 与 PP-OCRv6 tiny 模型
-│   └── ...                     1.x 测试与界面预览工具
+├── tools/                      1.x 测试与界面预览工具
 ├── build/
-│   ├── CodePointRust.iss       2.0 Inno Setup 安装包脚本
+│   ├── CodePointRust.iss       2.0 安装包脚本（根目录旧位置）
 │   └── version_info.txt        Windows 文件版本信息
 ├── codepoint/ / main.py / run.bat / requirements.txt / tests/
 │                               ★ 1.x Python 版源码（归档，见 README-1x.md）
@@ -181,7 +187,7 @@ codepoint/
 ## 6. 文档索引
 
 - **2.0 快速上手与功能**：本文件 [README.md](README.md)
-- **2.0 构建、配置与版本变更**：[rust-app/README.md](rust-app/README.md)
+- **2.0 构建、配置与版本变更**：[CodePointRust/README.md](CodePointRust/README.md)
 - **1.x Python 版说明**：[README-1x.md](README-1x.md)
 - **1.x 详细维护手册**：[CodePoint-维护手册.md](CodePoint-维护手册.md)
 - **打包与版本号约定**：[AGENTS.md](AGENTS.md)
