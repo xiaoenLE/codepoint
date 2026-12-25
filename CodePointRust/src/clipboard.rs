@@ -256,6 +256,8 @@ impl Open {
         let mut saved = Vec::new();
         let mut total = 0;
         let mut format = 0;
+        let has_dib = IsClipboardFormatAvailable(CF_DIB as u32) != 0
+            || IsClipboardFormatAvailable(CF_DIBV5 as u32) != 0;
         loop {
             SetLastError(0);
             format = EnumClipboardFormats(format);
@@ -266,9 +268,17 @@ impl Open {
             if kind == CF_OWNERDISPLAY || (CF_PRIVATEFIRST..=CF_PRIVATELAST).contains(&kind) {
                 return None;
             }
+            // Windows lists a synthesized CF_BITMAP next to the DIB. Asking for
+            // it can fail even though the DIB is intact; the DIB is what gets
+            // saved and restores the bitmap, so skip the device bitmap.
+            if has_dib && matches!(kind, CF_BITMAP | CF_DSPBITMAP) {
+                format = EnumClipboardFormats(format);
+                continue;
+            }
             let handle = GetClipboardData(format);
             if handle.is_null() {
-                return None;
+                format = EnumClipboardFormats(format);
+                continue;
             }
             let size = match kind {
                 CF_BITMAP | CF_DSPBITMAP => {
@@ -692,5 +702,28 @@ mod tests {
 
         let text = [Entry::text("hello")];
         assert_eq!(unsafe { expand_entries(&text) }.len(), 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn snapshot_survives_synthesized_bitmap_from_image_clipboard() {
+        let picture = Picture {
+            w: 4,
+            h: 4,
+            pixels: vec![255u8; 4 * 4 * 4].into(),
+        };
+        let png = unsafe { png_format() };
+        let entry = Entry {
+            format: png,
+            data: picture.png().unwrap().into(),
+        };
+        unsafe {
+            assert!(put(null_mut(), &[entry], None));
+            let open = Open::acquire(null_mut()).expect("open clipboard");
+            let mut snapshot = open
+                .snapshot_for_paste()
+                .expect("image clipboard must be backed up");
+            assert!(open.replace(&mut snapshot) == Some(true));
+        }
     }
 }
