@@ -29,6 +29,12 @@ class UiBridge:
     #: 补全预览窗。payload: card（ui.card.Card 实例）
     CARD_SHOW = "card.show"
     CARD_HIDE = "card.hide"
+    HISTORY_SHOW = "history.show"
+    HISTORY_HIDE = "history.hide"
+    HISTORY_CHANGED = "history.changed"
+    SCREENSHOT = "screenshot.show"
+    SCREENSHOT_HIDE = "screenshot.hide"
+    TRANSLATE_SELECTION = "translate.selection"
     #: 流式生成过程中刷正文 —— 只更新内容，不动位置不重启动画
     CARD_STREAM = "card.stream"
     STATUS = "status"
@@ -53,6 +59,15 @@ class UiBridge:
             self._queue.put_nowait(event)
         except Exception:      # noqa: BLE001
             pass
+
+    def wait_for_window(self) -> UiEvent:
+        """托盘冷启动时还没有窗口需要刷新。首次显示后由 Tk 按原顺序处理余下事件。"""
+        wake = {self.SHOW_WINDOW, self.HISTORY_SHOW, self.SCREENSHOT,
+                self.TRANSLATE_SELECTION, self.CARD_SHOW, self.QUIT}
+        while True:
+            event = self._queue.get()
+            if event.kind in wake:
+                return event
 
     def poll(self, limit: int = 64) -> List[UiEvent]:
         """界面线程调用（建议挂在 after(30, ...) 上）。"""

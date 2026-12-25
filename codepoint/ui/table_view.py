@@ -136,7 +136,7 @@ class TableRow(tk.Canvas):
             self.create_rectangle(0, 0, w, h, fill=theme.HOVER, outline=theme.HOVER)
 
         columns = self._view.columns
-        self._widths, self._x0 = self._view.layout(w)
+        self._widths, self._x0 = self._view.layout(w + 2*self._view.PAD_X)
         x = 0.0
         for idx, (col, cw) in enumerate(zip(columns, self._widths)):
             value = self._row.cells[idx] if idx < len(self._row.cells) else ""
@@ -150,7 +150,7 @@ class TableRow(tk.Canvas):
                 color = theme.TEXT_BODY if self._row.enabled else theme.TEXT_FAINT
                 self.create_text(
                     x + 8 if col.align == "w" else x + cw - 8, h / 2,
-                    text=value, anchor=col.align, fill=color,
+                    text=widgets.ellipsize(self, value, cw-16, 10), anchor=col.align, fill=color,
                     font=theme.F_BODY)
             x += cw
 
@@ -228,6 +228,7 @@ class TableView(tk.Frame):
         self.on_cell = on_cell or (lambda _rid, _key: None)
         self._renderers = dict(renderers or {})
         self._rows: List[TableRow] = []
+        self._data = None
         self._empty: Optional[tk.Label] = None
 
         self.header = tk.Canvas(self, height=self.HEADER_H, bg=theme.BG,
@@ -236,17 +237,12 @@ class TableView(tk.Frame):
         self.header.bind("<Configure>", lambda _e: self._draw_header())
 
         # 可滚动区域
-        from tkinter import ttk
-
         body = tk.Frame(self, bg=theme.BG)
         body.pack(fill="both", expand=True)
         self._canvas = tk.Canvas(body, bg=theme.BG, bd=0, highlightthickness=0)
         self._canvas.pack(side="left", fill="both", expand=True)
-        self._sb = ttk.Scrollbar(body, orient="vertical",
-                                 style="Thin.Vertical.TScrollbar",
-                                 command=self._canvas.yview)
+        self._sb = widgets.AutoScrollbar(body, self._canvas.yview)
         self._canvas.configure(yscrollcommand=self._sb.set)
-        self._sb.pack(side="right", fill="y")
         self._holder = tk.Frame(self._canvas, bg=theme.BG)
         self._win = self._canvas.create_window((0, 0), window=self._holder, anchor="nw")
         self._holder.bind("<Configure>", lambda _e: self._canvas.configure(
@@ -303,6 +299,9 @@ class TableView(tk.Frame):
     # ------------------------------------------------------------ 数据
 
     def set_rows(self, rows: Sequence[Row]) -> None:
+        if self._data == rows:
+            return
+        self._data = list(rows)
         for row in self._rows:
             row.destroy()
         self._rows = []
@@ -310,7 +309,7 @@ class TableView(tk.Frame):
             self._empty.destroy()
             self._empty = None
         if not rows:
-            self._empty = tk.Label(self._holder, text="列表是空的，点上面的「增加+」加一条",
+            self._empty = tk.Label(self._holder, text="暂无规则",
                                    bg=theme.BG, fg=theme.TEXT_FAINT, font=theme.F_EMPTY)
             self._empty.pack(pady=40)
             return

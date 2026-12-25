@@ -11,6 +11,9 @@ logs/
 
 # PyInstaller 构建中间产物（保留 build/ 下的源素材 icon.ico、version_info.txt）
 build/CodePoint/
+build/native/
+native/target/
+rust-app/target/
 build/preview/
 build/preview_dialog/
 

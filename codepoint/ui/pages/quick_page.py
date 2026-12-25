@@ -22,16 +22,16 @@ class QuickActionPage(TablePage):
 
     # 列：检测字符串 / 检测方法 / 补全内容 / 操作
     columns = (
-        Column("checkbox", "启", 60),
-        Column("trigger", "检测字符串", 150),
-        Column("mode", "检测方法", 100),
+        Column("checkbox", "启用", 66),
+        Column("trigger", "触发词", 116),
+        Column("mode", "匹配方式", 88),
         Column("content", "补全内容", 0, stretch=True),
         Column("action", "操作", 74, align="e"),
     )
 
     def _build_actions(self) -> None:
-        self.header.button("增加+", self._add)
-        self.header.button("恢复默认", self._reset)
+        self.header.button("恢复默认", self._reset, kind="Ghost")
+        self.header.button("＋ 添加规则", self._add)
 
     # ------------------------------------------------------------ 数据
 

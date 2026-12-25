@@ -288,6 +288,11 @@ class TestEscapeCancelsGeneration(unittest.TestCase):
         p.handle(key(vk))
         self.assertEqual(calls, [1])
 
+    def test_escape_dismissing_panel_is_consumed(self):
+        p, vk = self._pipeline(lambda: True)
+        self.assertTrue(p.handle(key(vk)))
+        self.assertEqual(p.stats.keys_swallowed, 1)
+
     def test_escape_keyup_does_not_trigger(self):
         calls = []
         p, vk = self._pipeline(lambda: calls.append(1))

@@ -25,7 +25,7 @@ from codepoint.platform_win.winapi import (                        # noqa: E402
 )
 from codepoint.ui.bridge import UiBridge                           # noqa: E402
 from codepoint.ui.main_window import (                             # noqa: E402
-    PAGE_ABOUT, PAGE_GENERAL, PAGE_HOME, PAGE_QUICK, PAGE_RULES, MainWindow,
+    PAGE_ABOUT, PAGE_GENERAL, PAGE_HOME, PAGE_QUICK, PAGE_RULES, PAGE_TOOLS, PAGE_AI, MainWindow,
 )
 from codepoint.ui.ports import NullFacade                          # noqa: E402
 from tools.grab_window import grab                                # noqa: E402
@@ -35,6 +35,8 @@ SHOTS: List[Tuple[str, str]] = [
     ("02_rules", PAGE_RULES),
     ("03_quick", PAGE_QUICK),
     ("04_general", PAGE_GENERAL),
+    ("04_tools", PAGE_TOOLS),
+    ("04_ai", PAGE_AI),
     ("05_about", PAGE_ABOUT),
 ]
 

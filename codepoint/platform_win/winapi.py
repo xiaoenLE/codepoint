@@ -431,6 +431,8 @@ user32.UnregisterHotKey.argtypes = [HWND, c_int]
 user32.UnregisterHotKey.restype = BOOL
 
 # ------------------------------ user32：剪贴板
+user32.RegisterClipboardFormatW.argtypes = [LPCWSTR]
+user32.RegisterClipboardFormatW.restype = UINT
 user32.AddClipboardFormatListener.argtypes = [HWND]
 user32.AddClipboardFormatListener.restype = BOOL
 user32.RemoveClipboardFormatListener.argtypes = [HWND]
@@ -449,6 +451,8 @@ user32.IsClipboardFormatAvailable.argtypes = [UINT]
 user32.IsClipboardFormatAvailable.restype = BOOL
 user32.GetClipboardSequenceNumber.argtypes = []
 user32.GetClipboardSequenceNumber.restype = DWORD
+user32.GetClipboardOwner.argtypes = []
+user32.GetClipboardOwner.restype = HWND
 
 # ------------------------------ user32：菜单
 user32.CreatePopupMenu.argtypes = []
@@ -471,6 +475,9 @@ user32.ScreenToClient.argtypes = [HWND, POINTER(POINT)]
 user32.ScreenToClient.restype = BOOL
 user32.GetSystemMetrics.argtypes = [c_int]
 user32.GetSystemMetrics.restype = c_int
+if hasattr(user32, "SetThreadDpiAwarenessContext"):
+    user32.SetThreadDpiAwarenessContext.argtypes = [HANDLE]
+    user32.SetThreadDpiAwarenessContext.restype = HANDLE
 user32.SetMenuDefaultItem.argtypes = [HMENU, UINT, UINT]
 user32.SetMenuDefaultItem.restype = BOOL
 
@@ -511,6 +518,8 @@ kernel32.CreateMutexW.argtypes = [c_void_p, BOOL, LPCWSTR]
 kernel32.CreateMutexW.restype = HANDLE
 kernel32.GlobalAlloc.argtypes = [UINT, c_size_t]
 kernel32.GlobalAlloc.restype = HGLOBAL
+kernel32.GlobalSize.argtypes = [HGLOBAL]
+kernel32.GlobalSize.restype = c_size_t
 kernel32.GlobalFree.argtypes = [HGLOBAL]
 kernel32.GlobalFree.restype = HGLOBAL
 kernel32.GlobalLock.argtypes = [HGLOBAL]
@@ -541,6 +550,14 @@ gdi32.GetDIBits.argtypes = [HANDLE, HANDLE, UINT, UINT, c_void_p, c_void_p, UINT
 gdi32.GetDIBits.restype = c_int
 gdi32.CreateCompatibleDC.argtypes = [HANDLE]
 gdi32.CreateCompatibleDC.restype = HANDLE
+gdi32.CreateDIBSection.argtypes = [HANDLE, c_void_p, UINT, POINTER(c_void_p), HANDLE, DWORD]
+gdi32.CreateDIBSection.restype = HANDLE
+gdi32.SelectObject.argtypes = [HANDLE, HANDLE]
+gdi32.SelectObject.restype = HANDLE
+gdi32.BitBlt.argtypes = [HANDLE, c_int, c_int, c_int, c_int, HANDLE, c_int, c_int, DWORD]
+gdi32.BitBlt.restype = BOOL
+gdi32.GdiFlush.argtypes = []
+gdi32.GdiFlush.restype = BOOL
 gdi32.DeleteDC.argtypes = [HANDLE]
 gdi32.DeleteDC.restype = BOOL
 gdi32.DeleteObject.argtypes = [HANDLE]

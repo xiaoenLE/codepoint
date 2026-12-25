@@ -14,9 +14,9 @@ from __future__ import annotations
 from typing import Optional
 
 from .bridge import UiBridge
-from .card import Card, CardLook, CardWindow
+from ..core.card import Card
 
-__all__ = ["IndicatorNotifier", "CardWindow", "Card", "CardLook"]
+__all__ = ["IndicatorNotifier", "Card"]
 
 
 class IndicatorNotifier:

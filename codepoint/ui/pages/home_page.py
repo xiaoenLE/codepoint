@@ -1,22 +1,13 @@
-"""「程序列表」页。
-
-  · 顶部一个蓝色大「+」按钮：点开就能从"正在运行的程序"里挑，不用手输进程名
-  · 下面是程序卡片：图标 + 程序名（粗体）+ 完整路径（灰字）+ 右侧启用开关
-  · 列表为空时显示三行提示文案
-
-**关键的一条状态栏**：实时显示"你现在切过去的那个程序生效了没有"。
-这类工具最难受的体验就是"加了程序但不知道有没有生效，只能打字试试看" ——
-状态栏把结论直接写在脸上，后面还跟一个「加入列表」按钮一键加进来。
-"""
+"""应用范围、常用快捷键和程序列表。"""
 
 from __future__ import annotations
 
 import tkinter as tk
 from typing import Dict, List, Optional
 
-from ...core.models import AppItem
+from ...core.models import AppItem, MATCH_ALL
 from .. import icons, theme, widgets
-from .base import Page
+from .base import Page, PageHeader
 
 POLL_MS = 1000          # 前台程序轮询间隔（底层带缓存，很便宜）
 
@@ -24,7 +15,7 @@ POLL_MS = 1000          # 前台程序轮询间隔（底层带缓存，很便宜
 class HomePage(Page):
     """主页：程序列表 + 生效状态。"""
 
-    def __init__(self, master, facade, **kw) -> None:
+    def __init__(self, master, facade, *, open_tools=None, **kw) -> None:
         super().__init__(master, **kw)
         self.facade = facade
         self._icons = icons.IconCache(32)
@@ -33,28 +24,44 @@ class HomePage(Page):
         self._width = 640
         self._hint_text = ""
 
-        # ---- 大「+」按钮 ----
-        self.add_holder = tk.Frame(self.content, bg=theme.BG)
-        self.add_holder.pack(pady=(24, 6))
-        _BigPlusButton(self.add_holder, command=self.add_program).pack()
+        self._items = None
+        self._foreground = None
+        header = PageHeader(self.content, text="程序列表")
+        header.pack(fill="x", padx=self.pad, pady=(self.pad, 20))
+        header.button("＋ 添加程序", self.add_program)
+        self._count = tk.Label(header, font=theme.F_BODY, bg=self._bg, fg=theme.TEXT_MUTED)
+        self._count.pack(side="left", padx=(8, 0), pady=(6, 0))
+
+        shortcuts = tk.Frame(self.content, bg=self._bg)
+        shortcuts.pack(fill="x", padx=self.pad, pady=(0, 20))
+        self._keys = []
+        for index, (label, glyph, color, tint) in enumerate((
+                ("剪贴板历史", "\ue77f", theme.PRIMARY, theme.PRIMARY_SOFT),
+                ("截图标注", "\ue722", theme.SUCCESS_HOVER, theme.SUCCESS_SOFT),
+                ("划词翻译", "\ue8c1", theme.VIOLET, theme.VIOLET_SOFT))):
+            shortcuts.columnconfigure(index, weight=1, uniform="shortcut")
+            tile = _Shortcut(shortcuts, label, glyph, color, tint, open_tools)
+            tile.grid(row=0, column=index, sticky="ew", padx=(0 if not index else 6,
+                                                               0 if index == 2 else 6))
+            self._keys.append(tile)
 
         # ---- 状态栏 ----
         self.status = _ScopeBar(self.content, on_add=self.add_current_program)
-        self.status.pack(fill="x", padx=self.pad, pady=(8, 14))
+        self.status.pack(fill="x", padx=self.pad, pady=(0, 10))
 
         # ---- 运行提示 ----
         # 平时是空的（而且**不占位置** —— 没内容就 pack_forget），只在
         # 标点替换静默失效这类事上才冒出来说一句"为什么不转换"。
-        self.hint = tk.Label(self.content, text="", bg=theme.BG, fg=theme.WARNING,
+        self.hint = tk.Label(self.content, text="", bg=self._bg, fg=theme.WARNING,
                              font=theme.F_SMALL, justify="left", anchor="w",
                              wraplength=theme.CONTENT_MAX_WIDTH - 40)
 
         # ---- 卡片列表 ----
-        self.list_holder = tk.Frame(self.content, bg=theme.BG)
+        self.list_holder = tk.Frame(self.content, bg=self._bg)
         self.list_holder.pack(fill="both", expand=True, padx=self.pad, pady=(0, 20))
         self.empty = widgets.EmptyState(
             self.list_holder,
-            lines=("空空如也", '快点击"+"按钮', "添加需要的程序进来吧！"))
+            lines=("暂无程序",), bg=self._bg)
         self.list_holder.bind("<Configure>", self._on_resize)
 
     # ------------------------------------------------------------ 生命周期
@@ -69,11 +76,15 @@ class HomePage(Page):
         """每秒刷新一次"当前程序"状态栏。"""
         try:
             window = self.facade.foreground_app()
-            self.status.update_status(
-                self.facade.describe_scope(window),
-                self.facade.is_in_scope(window),
-                window.process_name if window else "",
-            )
+            if window and window.pid != self.facade.self_pid():
+                self._foreground = window
+            window = self._foreground
+            if window:
+                self.status.update_status(
+                    self.facade.describe_scope(window), self.facade.is_in_scope(window),
+                    window.process_name)
+            else:
+                self.status.update_status(self._mode(), True, "")
             self._set_hint(self.facade.runtime_hint())
         except Exception:      # noqa: BLE001
             pass
@@ -112,7 +123,22 @@ class HomePage(Page):
     # ------------------------------------------------------------ 列表
 
     def _rebuild(self) -> None:
-        items = list(self.facade.get_settings().app_items)
+        settings = self.facade.get_settings()
+        items = list(settings.app_items)
+        self._count.configure(text=f"{len(items)} 个程序")
+        for tile, key, enabled in zip(self._keys,
+                (settings.clipboard_history_hotkey, settings.screenshot_hotkey,
+                 settings.translation_hotkey),
+                (settings.clipboard_history_enabled, settings.screenshot_hotkey_enabled,
+                 settings.translation_hotkey_enabled)):
+            tile.update_key((key or "未设置") if enabled else "已关闭")
+
+        signature = [(self._key(i), i.title(), i.path) for i in items]
+        if self._items == signature:
+            for item in items:
+                self._cards[self._key(item)].set_enabled(item.enabled)
+            return
+        self._items = signature
         for card in self._cards.values():
             card.destroy()
         self._cards = {}
@@ -135,6 +161,11 @@ class HomePage(Page):
                 width=self._width)
             card.pack(fill="x", pady=(0, 8))
             self._cards[key] = card
+
+    def _mode(self):
+        if self.facade.get_settings().match_mode == MATCH_ALL:
+            return "所有程序生效，以下程序除外"
+        return "仅对列表中已开启的程序生效"
 
     @staticmethod
     def _key(item: AppItem) -> str:
@@ -162,7 +193,7 @@ class HomePage(Page):
             return
         if ask_confirm(self.winfo_toplevel(), title="移除程序",
                        message=f'把「{item.title()}」从列表里移除？\n'
-                               f"之后它就不会被自动转换标点了。",
+                               f"移除后将按默认范围处理。",
                        confirm_text="移除", danger=True):
             settings = self.facade.get_settings()
             settings.app_items = [i for i in settings.app_items if self._key(i) != key]
@@ -188,7 +219,7 @@ class HomePage(Page):
 
     def add_current_program(self) -> None:
         """把当前前台程序一键加进列表。"""
-        window = self.facade.foreground_app()
+        window = self._foreground
         name = getattr(window, "process_name", "") if window is not None else ""
         if not name:
             self.facade.notify("没有抓到程序", "先切到目标软件窗口，再回来点「加入列表」。")
@@ -225,47 +256,47 @@ def _pretty(process_name: str) -> str:
     return (name[:1].upper() + name[1:]) if name else process_name
 
 
-# ------------------------------------------------------------------ 大「+」按钮
+class _Shortcut(tk.Canvas):
+    def __init__(self, master, label, glyph, color, tint, command):
+        super().__init__(master, width=1, height=82, bd=0, highlightthickness=0,
+                         bg=theme.WORKSPACE, cursor="hand2")
+        self._label, self._glyph = label, glyph
+        self._color, self._tint = color, tint
+        self._key = ""
+        self._hover = False
+        self.bind("<Configure>", self._draw)
+        self.bind("<Enter>", lambda e: self._highlight(True))
+        self.bind("<Leave>", lambda e: self._highlight(False))
+        if command:
+            self.bind("<Button-1>", lambda e: command())
 
+    def update_key(self, key):
+        if self._key != key:
+            self._key = key
+            self._draw()
 
-class _BigPlusButton(tk.Canvas):
-    """顶部那个蓝色大加号按钮。"""
+    def _highlight(self, on):
+        self._hover = on
+        self._draw()
 
-    W, H = 135, 36
-
-    def __init__(self, master, *, command) -> None:
-        super().__init__(master, width=self.W, height=self.H, bg=theme.BG,
-                         bd=0, highlightthickness=0, cursor="hand2")
-        self._command = command
-        self._state = "normal"
-        self.bind("<Enter>", lambda _e: self._set_state("hover"))
-        self.bind("<Leave>", lambda _e: self._set_state("normal"))
-        self.bind("<Button-1>", lambda _e: self._set_state("active"))
-        self.bind("<ButtonRelease-1>", lambda _e: self._release())
-        self._render()
-
-    def _set_state(self, state: str) -> None:
-        self._state = state
-        self._render()
-
-    def _release(self) -> None:
-        self._set_state("hover")
-        self._command()
-
-    def _render(self) -> None:
+    def _draw(self, event=None):
         self.delete("all")
-        color = {
-            "normal": theme.PRIMARY,
-            "hover": theme.PRIMARY_HOVER,
-            "active": theme.PRIMARY_ACTIVE,
-        }[self._state]
-        widgets.rounded_rect(self, 1, 1, self.W - 1, self.H - 1, 6,
-                             fill=color, outline=color)
-        icons.draw(self, "plus", 20, "#FFFFFF",
-                   (self.W - 20) / 2, (self.H - 20) / 2)
-
-
-# ------------------------------------------------------------------ 状态栏
+        w = self.winfo_width()
+        widgets.rounded_rect(self, 1, 1, w-1, 81, 12, fill=theme.BG,
+                             outline=self._color if self._hover else theme.BORDER)
+        x = 18
+        if w >= 188:
+            widgets.rounded_rect(self, 16, 20, 58, 62, 11, fill=self._tint, outline=self._tint)
+            self.create_text(37, 41, text=self._glyph, fill=self._color,
+                             font=("Segoe MDL2 Assets", 16))
+            x = 72
+        self.create_text(x, 29, text=self._label, fill=theme.TEXT,
+                         font=theme.F_CARD_NAME, anchor="w")
+        self.create_text(x, 53, text=self._key, fill=theme.TEXT_MUTED,
+                         font=("Segoe UI Semibold", 10), anchor="w")
+        if w >= 210:
+            self.create_text(w-19, 41, text="\ue76c", font=("Segoe MDL2 Assets", 9),
+                             fill=self._color if self._hover else theme.TEXT_FAINT)
 
 
 class _ScopeBar(tk.Canvas):
@@ -274,7 +305,7 @@ class _ScopeBar(tk.Canvas):
     H = 46
 
     def __init__(self, master, *, on_add) -> None:
-        super().__init__(master, height=self.H, bg=theme.BG, bd=0,
+        super().__init__(master, height=self.H, bg=theme.WORKSPACE, bd=0,
                          highlightthickness=0)
         self._on_add = on_add
         self._text = "正在识别当前程序…"
@@ -352,14 +383,14 @@ class _ScopeBar(tk.Canvas):
         elif self._ok:
             bg, border = theme.SUCCESS_SOFT, theme.SUCCESS_SOFT
         else:
-            bg, border = theme.SUNKEN, theme.SUNKEN
+            bg, border = theme.PRIMARY_SOFT, theme.PRIMARY_SOFT
         widgets.rounded_rect(self, 1, 1, w - 1, h - 1, theme.CARD_RADIUS,
                              fill=bg, outline=border, width=1)
 
         dot = theme.SUCCESS if self._ok else theme.TEXT_FAINT
         cy = h / 2
         self.create_oval(14, cy - 4, 22, cy + 4, fill=dot, outline=dot)
-        self.create_text(32, cy, text=self._text, anchor="w",
+        self.create_text(32, cy, text=widgets.ellipsize(self, self._text, w - (154 if self._process and not self._ok else 50), 9), anchor="w",
                          fill=theme.TEXT_BODY if self._ok else theme.TEXT_MUTED,
                          font=theme.F_SMALL)
 

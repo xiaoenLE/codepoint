@@ -98,7 +98,7 @@ def build_payload(settings: Settings, *, now: Optional[datetime] = None) -> Dict
         "app": APP_DISPLAY_NAME,
         "app_version": __version__,
         "exported_at": stamp,
-        "settings": settings.to_dict(),
+        "settings": {k: v for k, v in settings.to_dict().items() if k not in ("baidu_secret_key", "microsoft_key")},
     }
 
 

@@ -52,6 +52,42 @@ def run_selftest() -> int:
         print(f"tkinter         : 缺失 —— {exc}\n"
               f"                  请换一个带 tkinter 的 Python 解释器")
 
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        from PIL import Image, ImageTk
+        from codepoint.platform_win import user_secret
+        if user_secret.decode(user_secret.encode("CodePoint")) != "CodePoint":
+            raise RuntimeError("无法在本机保存翻译密钥")
+        from codepoint.platform_win.ocr import recognize
+        from codepoint.services.annotations import Mark, render
+        sample = render(Image.new("RGB", (240, 60), "white"),
+                        [Mark("文字", ((8, 8),), "black", 5, "CodePoint 123")])
+        root = tkinter.Tk()
+        root.withdraw()
+        try:
+            photo = ImageTk.PhotoImage(sample, master=root)
+            if photo.width() != sample.width:
+                raise RuntimeError("钉图组件加载失败")
+            del photo
+        finally:
+            root.destroy()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(recognize, sample).result()
+        print("截图标注与识字  : " + ("OK" if result else "未识别到测试文本"))
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        print(f"截图标注与识字  : {exc}")
+
+    try:
+        from codepoint.platform_win.translation_panel import TranslationPanel
+        panel = TranslationPanel(lambda: None)
+        panel.close()
+        print("Rust 划词面板   : OK")
+    except OSError as exc:
+        if getattr(sys, "frozen", False):
+            ok = False
+        print(f"Rust 划词面板   : 使用通用窗口 ({exc})")
+
     from codepoint.core.config import resolve_config_dir
     from codepoint.core.defaults import default_punctuation_rules, default_quick_actions
     rules = default_punctuation_rules()

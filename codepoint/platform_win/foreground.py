@@ -69,6 +69,10 @@ def foreground_hwnd() -> int:
         return 0
 
 
+def activate(hwnd: int) -> bool:
+    return bool(hwnd and user32.SetForegroundWindow(HWND(hwnd)))
+
+
 def window_title(hwnd: int) -> str:
     if not hwnd:
         return ""

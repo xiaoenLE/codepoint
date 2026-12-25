@@ -216,7 +216,9 @@ class KeyboardPipeline:
         #     FIM 一次可能补十几行、跑十几秒，早看到跑偏就该能停手。
         #     这里只是"通知"，真正的中断由 app 在流式回调里抛异常完成。
         if key.is_down and key.vk == VK_ESCAPE and self._cancel_hook is not None:
-            self._cancel_hook()
+            if self._cancel_hook() is True:  # 关闭未取得焦点的划词面板
+                self._stats.keys_swallowed += 1
+                return True
 
         # 只有成功接受当前补全才吞掉 Tab。其余会改变编辑位置的按键使结果失效。
         pending = self._pending_text

@@ -9,17 +9,15 @@ from typing import Callable, Optional, Tuple
 from .winapi import CF_UNICODETEXT, GMEM_MOVEABLE, kernel32, user32
 
 
-_register_format = user32.RegisterClipboardFormatW
-_register_format.argtypes = [ctypes.c_wchar_p]
-_register_format.restype = ctypes.c_uint
 # Invtmatic 所用的编辑器在没有选区时可复制整行，并用这个格式标记。
-_WHOLE_LINE = _register_format("MSDEVLineSelect")
+_WHOLE_LINE = user32.RegisterClipboardFormatW("MSDEVLineSelect")
+_VS_LINE = user32.RegisterClipboardFormatW("VisualStudioEditorOperationsLineCutCopyClipboardTag")
 
 
-def _open_clipboard(retries: int = 6, delay: float = 0.02) -> bool:
+def _open_clipboard(retries: int = 6, delay: float = 0.02, *, owner=None) -> bool:
     attempts = max(1, retries)
     for attempt in range(attempts):
-        if user32.OpenClipboard(None):
+        if user32.OpenClipboard(owner):
             return True
         if attempt + 1 < attempts:
             time.sleep(delay)
@@ -52,6 +50,24 @@ def get_text(*, selection_only: bool = False) -> Optional[str]:
         return _read_text()
     except Exception:      # noqa: BLE001
         return None
+    finally:
+        user32.CloseClipboard()
+
+
+def selected_from(pid: int):
+    """核对刚复制内容的来源及整行标记，避免把其它软件的剪贴板送去翻译。"""
+    if not pid or not _open_clipboard():
+        return None
+    try:
+        owner = user32.GetClipboardOwner()
+        source = ctypes.c_uint32()
+        if not owner or not user32.GetWindowThreadProcessId(owner, ctypes.byref(source)):
+            return None
+        if source.value != pid:
+            return None
+        whole_line = any(user32.IsClipboardFormatAvailable(fmt) for fmt in (_WHOLE_LINE, _VS_LINE))
+        text = "" if whole_line else _read_text()
+        return (text or "", sequence_number())
     finally:
         user32.CloseClipboard()
 

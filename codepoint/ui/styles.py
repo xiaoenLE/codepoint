@@ -55,12 +55,12 @@ def install_styles(root: tk.Misc) -> ttk.Style:
                           ("active", theme.WARNING_HOVER)])
 
     style.configure("Ghost.TButton", background=theme.SUNKEN, foreground=theme.TEXT_BODY,
-                    font=(fam, 10), borderwidth=0, padding=(10, 6))
+                    font=(fam, 10), borderwidth=0, padding=(12, 6), width=0)
     style.map("Ghost.TButton",
               background=[("active", theme.SUNKEN_HOVER), ("pressed", theme.BORDER)])
 
     style.configure("Tool.TButton", background=theme.PRIMARY, foreground=theme.TEXT_ON_PRIMARY,
-                    font=(fam, 10), borderwidth=0, padding=(10, 5))
+                    font=(fam, 10), borderwidth=0, padding=(14, 6), width=0)
     style.map("Tool.TButton",
               background=[("active", theme.PRIMARY_HOVER), ("pressed", theme.PRIMARY_ACTIVE)])
 
@@ -80,6 +80,8 @@ def install_styles(root: tk.Misc) -> ttk.Style:
 
     style.configure("TCombobox", fieldbackground=theme.SUNKEN, background=theme.SUNKEN,
                     foreground=theme.TEXT, borderwidth=0, arrowsize=13,
+                    bordercolor=theme.SUNKEN, darkcolor=theme.SUNKEN,
+                    lightcolor=theme.SUNKEN, arrowcolor=theme.TEXT_MUTED,
                     padding=(8, 5))
     style.map("TCombobox",
               fieldbackground=[("readonly", theme.SUNKEN)],
@@ -115,8 +117,13 @@ def install_styles(root: tk.Misc) -> ttk.Style:
     style.configure("Data.Treeview.Item", padding=(0, 0))
 
     # 滚动条：默认的又宽又丑，收细
+    style.layout("Thin.Vertical.TScrollbar", [
+        ("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+            ("Vertical.Scrollbar.thumb", {"sticky": "nswe", "expand": True})]})])
     style.configure("Thin.Vertical.TScrollbar", background=theme.BORDER_STRONG,
-                    troughcolor=theme.BG, borderwidth=0, arrowsize=10, width=10)
+                    lightcolor=theme.BORDER_STRONG, darkcolor=theme.BORDER_STRONG,
+                    bordercolor=theme.BG, gripcount=0, troughcolor=theme.BG,
+                    borderwidth=0, arrowsize=8, width=8)
     style.map("Thin.Vertical.TScrollbar",
               background=[("active", theme.TEXT_FAINT)])
 

@@ -15,85 +15,109 @@ from ...core.models import (
     MATCH_ALL, MATCH_LABELS, MATCH_WHITELIST,
 )
 from ...services.ai_provider import PRESETS, PROVIDER_MOCK, PROVIDER_OPENAI
+from ...services.translation import ENGINES
 from .. import theme
-from .base import Page
+from .base import Page, PageHeader, Panel
 
 
 _CUSTOM_AI_SERVICE = "自定义"
 
 
 class GeneralPage(Page):
-    """常规设置。"""
+    """常规、截图翻译和 AI 的独立设置页。"""
 
-    def __init__(self, master, facade, **kw) -> None:
+    def __init__(self, master, facade, *, section="general", **kw) -> None:
         super().__init__(master, **kw)
         self.facade = facade
+        self.section = section
         self._build()
 
-    # ------------------------------------------------------------ 构建
+    def _snapshot(self):
+        # 缓存标量值。配置导入或托盘菜单发生改动时，再重建对应控件。
+        return tuple((k, v) for k, v in vars(self.facade.get_settings()).items()
+                     if isinstance(v, (int, float, str, bool)) and k != "global_enabled")
 
     def _build(self) -> None:
-        settings = self.facade.get_settings()
+        self._state = self._snapshot()
+        title, builder = {
+            "general": ("常规设置", self._general_section),
+            "tools": ("截图与翻译", self._tools_section),
+            "ai": ("AI 补全", self._ai_section),
+        }[self.section]
+        PageHeader(self.content, text=title).pack(fill="x", padx=self.pad, pady=(self.pad, 20))
+        builder(self.facade.get_settings())
 
-        self._section("程序生效范围")
+    def _general_section(self, settings):
+        self._section("标点替换")
         self._choice_row(
-            "程序列表模式",
-            options=[MATCH_LABELS[MATCH_WHITELIST], MATCH_LABELS[MATCH_ALL]],
+            "生效范围", options=[MATCH_LABELS[MATCH_WHITELIST], MATCH_LABELS[MATCH_ALL]],
             current=MATCH_LABELS.get(settings.match_mode, MATCH_LABELS[MATCH_WHITELIST]),
             on_change=self._on_mode)
-
-        self._section("标点替换")
-        self._switch_row("剪贴板中的中文标点转为英文标点",
-                         settings.enable_clipboard_replace, self._on_clipboard)
-        self._switch_row("仅在中文标点状态下替换",
-                         settings.require_ime, self._on_require_ime)
-        self._switch_row("输入法选词时保留标点键",
-                         settings.smart_guard_compose, self._on_guard)
+        self._switch_row("转换剪贴板中的中文标点", settings.enable_clipboard_replace, self._on_clipboard)
+        self._switch_row("仅在中文标点状态下替换", settings.require_ime, self._on_require_ime)
+        self._switch_row("选词时保留标点键", settings.smart_guard_compose, self._on_guard)
 
         self._section("快捷输入")
-        self._switch_row("启用快捷输入",
-                         settings.quick_action_enabled, self._on_quick_enabled)
-        self._switch_row("显示快捷输入的 Tab 提示",
-                         settings.indicator_enabled, self._on_indicator)
+        self._switch_row("启用快捷输入", settings.quick_action_enabled, self._on_quick_enabled)
+        self._switch_row("显示 Tab 提示", settings.indicator_enabled, self._on_indicator)
 
-        self._section("启动")
-        self._switch_row("开机自动启动",
-                         settings.enable_auto_startup, self._on_autostart)
-        self._switch_row("启动时收进托盘",
-                         settings.start_hidden, self._on_start_hidden)
-        self._switch_row("关闭窗口时收进托盘",
-                         settings.minimize_to_tray, self._on_minimize_tray)
+        self._section("启动与托盘")
+        self._switch_row("开机自动启动", settings.enable_auto_startup, self._on_autostart)
+        self._switch_row("启动时收进托盘", settings.start_hidden, self._on_start_hidden)
+        self._switch_row("关闭窗口时收进托盘", settings.minimize_to_tray, self._on_minimize_tray)
+        self._hotkey_row("暂停 / 恢复", settings.toggle_hotkey, self._record_hotkey)
 
-        self._section("全局热键")
-        self._hotkey_row("暂停 / 恢复热键", settings.toggle_hotkey, self._record_hotkey)
-
-        self._ai_section(settings)
-
-        self._section("配置备份")
+        self._section("配置管理")
         self._backup_row()
-
-        self._section("配置文件")
         self._config_row()
 
-    def refresh(self) -> None:
-        """整页重画。
+    def _tools_section(self, settings):
+        self._section("剪贴板历史")
+        self._switch_row("记录所有程序的复制内容", settings.clipboard_history_enabled,
+                         self._on_history)
+        right = self._hotkey_row("查看并粘贴", settings.clipboard_history_hotkey,
+                                 self._record_history_hotkey)
+        ttk.Button(right, text="清空历史", style="Ghost.TButton",
+                   command=self._clear_history).pack(side="left", padx=(6, 0))
 
-        设置可能被外部整体替换（导入配置），开关/下拉框里的旧值就全是错的，
-        逐个同步控件状态容易漏 —— 直接重建最省心。
-        """
-        self.rebuild()
-        self._build()
+        self._section("截图与标注")
+        self._switch_row("启用截图快捷键", settings.screenshot_hotkey_enabled,
+                         self._on_screenshot_hotkey)
+        self._hotkey_row("框选或全屏截图", settings.screenshot_hotkey,
+                         lambda var: self._record_tool_hotkey(var, self.facade.set_screenshot_hotkey))
+
+        self._section("文本翻译")
+        self._switch_row("启用划词翻译", settings.translation_hotkey_enabled,
+                         self._on_translation_hotkey)
+        self._hotkey_row("翻译选中文字", settings.translation_hotkey,
+                         lambda var: self._record_tool_hotkey(var, self.facade.set_translation_hotkey))
+        self._choice_row("翻译引擎", options=list(ENGINES.values()),
+                         current=ENGINES[settings.translation_engine], on_change=self._on_engine)
+        if settings.translation_engine in ("baidu", "compare"):
+            self._entry_row("百度 APP ID", settings.baidu_appid,
+                            lambda value: self._on_service_field("baidu_appid", value))
+            self._entry_row("百度密钥", settings.baidu_secret_key,
+                            lambda value: self._on_service_field("baidu_secret_key", value), secret=True)
+        if settings.translation_engine in ("microsoft", "compare"):
+            self._entry_row("微软密钥", settings.microsoft_key,
+                            lambda value: self._on_service_field("microsoft_key", value), secret=True)
+            self._entry_row("Azure 区域（可选）", settings.microsoft_region,
+                            lambda value: self._on_service_field("microsoft_region", value.lower()))
+        if settings.translation_engine == "libre":
+            self._entry_row("服务地址", settings.libretranslate_url, self._on_libretranslate)
+        notice = ("划词翻译会同时发送选中文字给百度和微软。" if settings.translation_engine == "compare"
+                  else "划词翻译会将选中文字发送给所选引擎。")
+        tk.Label(self._panel, text=notice, bg=theme.BG,
+                 fg=theme.TEXT_MUTED, font=theme.F_SMALL).pack(anchor="w", pady=(6, 0))
+
+    def refresh(self) -> None:
+        if self._state != self._snapshot():
+            self.rebuild()
+            self._build()
         super().refresh()
 
-    # ------------------------------------------------------------ 部件
-
     def _section(self, title: str) -> None:
-        holder = tk.Frame(self.content, bg=theme.BG)
-        holder.pack(fill="x", padx=self.pad, pady=(14, 6))
-        tk.Label(holder, text=title, bg=theme.BG, fg=theme.TEXT,
-                 font=theme.F_H1).pack(anchor="w")
-        line = tk.Frame(holder, bg=theme.BORDER, height=1)
-        line.pack(fill="x", pady=(8, 0))
+        self._panel = Panel(self.content, title, self.pad)
 
     def _color_row(self, title: str, current: str,
                    on_change: Callable[[str], None]) -> None:
@@ -145,7 +169,7 @@ class GeneralPage(Page):
         scale.bind("<ButtonRelease-1>", commit)
 
     def _card_size_row(self, settings) -> None:
-        right = self._row("字号 · 最大行数 · 宽度")
+        right = self._row("预览尺寸")
         specs = (
             ("字", "ai_card_font_size", settings.ai_card_font_size, 8, 24, 3),
             ("行", "ai_card_max_lines", settings.ai_card_max_lines, 3, 60, 3),
@@ -207,7 +231,7 @@ class GeneralPage(Page):
                                   current=settings.ai_hotkey or "").show()
         finally:
             self.facade.resume_hotkeys()
-        if not result:
+        if not result or self._conflicts_with_tool(result):
             return
         var.set(result)
         settings.ai_hotkey = result
@@ -221,8 +245,10 @@ class GeneralPage(Page):
         如果先 pack 左侧的 ``expand=True`` 容器，它会先把宽度吃掉，
         右侧的开关/下拉框就被挤出可视区（截图上表现为"开关只剩半个"）。
         """
-        row = tk.Frame(self.content, bg=theme.BG)
-        row.pack(fill="x", padx=self.pad, pady=(8, 0))
+        if len(self._panel.winfo_children()) > 1:
+            tk.Frame(self._panel, bg=theme.SUNKEN, height=1).pack(fill="x")
+        row = tk.Frame(self._panel, bg=theme.BG)
+        row.pack(fill="x", pady=7)
         right = tk.Frame(row, bg=theme.BG)
         right.pack(side="right", padx=(12, 0))
         tk.Label(row, text=title, bg=theme.BG, fg=theme.TEXT_BODY,
@@ -256,7 +282,7 @@ class GeneralPage(Page):
         right = self._row(title)
         var = tk.StringVar(value=current or "（未设置）")
         entry = tk.Entry(right, textvariable=var, width=16, state="readonly",
-                         bg=theme.SUNKEN, fg=theme.TEXT, relief="flat",
+                         bg=theme.SUNKEN, readonlybackground=theme.SUNKEN, fg=theme.TEXT, relief="flat",
                          font=theme.F_BODY, justify="center",
                          highlightthickness=0)
         entry.pack(side="left", ipady=5)
@@ -269,8 +295,6 @@ class GeneralPage(Page):
 
         right = self._row("配置目录")
         path = str(resolve_config_dir())
-        tk.Label(right, text=path, bg=theme.BG, fg=theme.TEXT_MUTED,
-                 font=theme.F_SMALL).pack(side="left")
         ttk.Button(right, text="打开目录", style="Ghost.TButton",
                    command=lambda: self._open_dir(path)).pack(side="left", padx=(8, 0))
 
@@ -286,7 +310,7 @@ class GeneralPage(Page):
     def _ai_section(self, settings) -> None:
         from ...services.ai_provider import FIM_FAMILY_CHOICES, FIM_STRATEGY_CHOICES
 
-        self._section("AI 补全")
+        self._section("模型服务")
 
         self._switch_row("启用 AI 补全",
                          settings.ai_enabled, self._on_ai_enabled)
@@ -309,16 +333,6 @@ class GeneralPage(Page):
         }
         self._update_ai_fields(settings.ai_provider)
 
-        summaries = (
-            ("生成参数", f"超时 {settings.ai_timeout:.0f} 秒 · 温度 {settings.ai_temperature:.2f}"
-                        f" · 最多 {settings.ai_max_tokens} token"),
-            ("上下文字数上限", f"光标前 {settings.ai_prefix_max_chars} · 光标后 {settings.ai_suffix_max_chars}"),
-        )
-        for title, value in summaries:
-            right = self._row(title)
-            tk.Label(right, text=value, bg=theme.BG, fg=theme.TEXT_BODY,
-                     font=theme.F_BODY).pack()
-
         self._switch_row(
             "关闭模型思考",
             settings.ai_disable_thinking, self._on_disable_thinking)
@@ -327,7 +341,7 @@ class GeneralPage(Page):
         ttk.Button(right, text="测试连接", style="Tool.TButton",
                    command=self._on_test_ai).pack(side="left", padx=(6, 0))
 
-        self._section("AI 补全预览窗")
+        self._section("补全预览")
         self._switch_row("插入前显示预览",
                          settings.ai_card_enabled, self._on_card_enabled)
         self._color_row("背景色", settings.ai_card_bg, self._on_card_bg)
@@ -335,18 +349,18 @@ class GeneralPage(Page):
         self._alpha_row(settings.ai_card_alpha)
         self._card_size_row(settings)
         self._number_row(
-            "预览关闭时间（秒，0 表示常驻）",
+            "自动关闭时间（秒）",
             "ai_card_timeout", settings.ai_card_timeout, 0, 300, 1, is_float=True)
         self._number_row(
             "读取光标前的行数",
             "ai_context_lines", settings.ai_context_lines, 0, 30, 1)
 
         self._switch_row(
-            "AI 补全遵守程序生效范围",
+            "仅在生效范围内补全",
             settings.ai_scope_limited, self._on_scope_limited)
 
         self._choice_row(
-            "AI 补全和快捷输入的写入方式",
+            "补全写入方式",
             options=[INSERT_LABELS[m] for m in INSERT_MODES],
             current=INSERT_LABELS.get(
                 settings.ai_insert_mode, INSERT_LABELS[INSERT_PASTE]),
@@ -363,7 +377,7 @@ class GeneralPage(Page):
                 FIM_STRATEGY_CHOICES, settings.ai_fim_strategy),
             on_change=self._on_fim_strategy)
         self._choice_row(
-            "模型的 FIM token 格式",
+            "FIM 标记格式",
             options=[label for _value, label in FIM_FAMILY_CHOICES],
             current=self._fim_choice_label(
                 FIM_FAMILY_CHOICES, settings.ai_fim_tokens),
@@ -430,6 +444,65 @@ class GeneralPage(Page):
     def _on_clipboard(self, value: bool) -> None:
         self.facade.get_settings().enable_clipboard_replace = value
         self._commit()
+
+    def _on_history(self, value: bool) -> None:
+        self.facade.get_settings().clipboard_history_enabled = value
+        self._commit(quiet=True)
+
+    def _clear_history(self) -> None:
+        from ..dialogs import ask_confirm
+
+        if ask_confirm(self.winfo_toplevel(), title="清空剪贴板历史",
+                       message="删除码点助手中的全部历史记录？系统剪贴板会保留当前内容。",
+                       confirm_text="清空", danger=True):
+            self.facade.clear_history()
+
+    def _on_translation_hotkey(self, value: bool) -> None:
+        self.facade.get_settings().translation_hotkey_enabled = value
+        self._commit(quiet=True)
+
+    def _on_engine(self, label: str) -> None:
+        self.facade.get_settings().translation_engine = next(
+            key for key, name in ENGINES.items() if name == label)
+        self._commit(quiet=True, live=False)
+        self.refresh()
+
+    def _on_service_field(self, field, value):
+        settings = self.facade.get_settings()
+        if getattr(settings, field) != value:
+            setattr(settings, field, value)
+            if not self.facade.save():
+                self.facade.notify("保存失败", "翻译设置暂未写入本机，请检查配置目录权限。")
+
+    def _on_libretranslate(self, value: str) -> None:
+        settings = self.facade.get_settings()
+        if settings.libretranslate_url != value:
+            settings.libretranslate_url = value
+            self._commit(quiet=True, live=False)
+
+    def _on_screenshot_hotkey(self, value: bool) -> None:
+        self.facade.get_settings().screenshot_hotkey_enabled = value
+        self._commit(quiet=True)
+
+    def _record_history_hotkey(self, var: tk.StringVar) -> None:
+        self._record_tool_hotkey(var, self.facade.set_history_hotkey)
+
+    def _record_tool_hotkey(self, var: tk.StringVar, register: Callable[[str], bool]) -> None:
+        from ..dialogs import HotkeyDialog, show_message
+
+        self.facade.suspend_hotkeys()
+        try:
+            key = HotkeyDialog(self.winfo_toplevel(), current=var.get()).show()
+        finally:
+            self.facade.resume_hotkeys()
+        if not key:
+            return
+        if not register(key):
+            show_message(self.winfo_toplevel(), title="热键不可用",
+                         message=f"{key} 已被占用或与复制、粘贴等操作冲突。请换一个组合键。")
+            return
+        var.set(key)
+        self._commit(live=False)
 
     def _on_require_ime(self, value: bool) -> None:
         self.facade.get_settings().require_ime = value
@@ -556,6 +629,18 @@ class GeneralPage(Page):
         self.facade.get_settings().minimize_to_tray = value
         self._commit(live=False)
 
+    def _conflicts_with_tool(self, key: str) -> bool:
+        from ..dialogs import show_message
+
+        settings = self.facade.get_settings()
+        if key.casefold() not in (settings.clipboard_history_hotkey.casefold(),
+                                  settings.screenshot_hotkey.casefold(),
+                                  settings.translation_hotkey.casefold()):
+            return False
+        show_message(self.winfo_toplevel(), title="热键不可用",
+                     message=f"{key} 已用于剪贴板历史、截图或翻译，请换一个组合键。")
+        return True
+
     def _record_hotkey(self, var: tk.StringVar) -> None:
         from ..dialogs import HotkeyDialog
 
@@ -567,7 +652,7 @@ class GeneralPage(Page):
                                   current=var.get()).show()
         finally:
             self.facade.resume_hotkeys()
-        if not result:
+        if not result or self._conflicts_with_tool(result):
             return
         var.set(result)
         self.facade.get_settings().toggle_hotkey = result

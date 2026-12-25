@@ -1,21 +1,36 @@
 # -*- mode: python ; coding: utf-8 -*-
 import argparse
+import os
+import subprocess
+from pathlib import Path
+from PyInstaller.utils.hooks import copy_metadata
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--onedir', action='store_true')
 args = parser.parse_args()
 
 
+cargo = Path("build/native/cargo/bin/cargo.exe")
+env = dict(os.environ)
+if cargo.exists():
+    env.update(PATH=str(cargo.parent.resolve()) + os.pathsep + env["PATH"],
+               CARGO_HOME=str(cargo.parents[1].resolve()),
+               RUSTUP_HOME=str(Path("build/native/rustup").resolve()))
+subprocess.run([str(cargo) if cargo.exists() else "cargo", "build", "--release", "--locked",
+                "--manifest-path", "native/Cargo.toml", "--target-dir", "build/native/target"],
+               env=env, check=True)
+
 a = Analysis(
     ['main.py'],
     pathex=['.'],
-    binaries=[],
-    datas=[('build/icon.ico', 'build')],
-    hiddenimports=[],
+    binaries=[('build/native/target/release/translation.dll', 'native')],
+    datas=[('build/icon.ico', 'build'), ('codepoint/ui/brand.png', 'codepoint/ui')] + copy_metadata('pillow'),
+    hiddenimports=['winrt.windows.foundation', 'winrt.windows.foundation.collections',
+                   'winrt.windows.globalization'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['numpy'],  # Pillow 可选依赖，截图只使用 RGB 字节和 ImageDraw。
     noarchive=False,
     optimize=0,
 )

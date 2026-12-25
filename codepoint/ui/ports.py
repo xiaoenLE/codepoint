@@ -11,10 +11,32 @@ from typing import Callable, List, Optional, Protocol, Tuple
 
 from ..core.events import WindowInfo
 from ..core.models import Settings
+from ..core.screenshot import Box, DesktopFrame
+from ..services.clipboard_history import ClipboardHistory
 
 
 class AppFacade(Protocol):
     """主窗口要用到的全部应用能力。"""
+
+    history: ClipboardHistory
+
+    def clear_history(self) -> None:
+        ...
+
+    def set_history_hotkey(self, key: str) -> bool:
+        ...
+
+    def set_screenshot_hotkey(self, key: str) -> bool:
+        ...
+
+    def set_translation_hotkey(self, key: str) -> bool:
+        ...
+
+    def copy_screenshot(self, frame: DesktopFrame, box: Box) -> bool:
+        ...
+
+    def recognize_screenshot(self, image) -> str:
+        ...
 
     # —— 配置 ——
     def get_settings(self) -> Settings:
@@ -132,6 +154,28 @@ class NullFacade:
         from ..core.config import build_default_settings
         self._settings = build_default_settings()
         self._preview = preview_apps
+        self.history = ClipboardHistory()
+
+    def clear_history(self) -> None:
+        self.history.clear()
+
+    def set_history_hotkey(self, key: str) -> bool:
+        self._settings.clipboard_history_hotkey = key
+        return True
+
+    def set_screenshot_hotkey(self, key: str) -> bool:
+        self._settings.screenshot_hotkey = key
+        return True
+
+    def set_translation_hotkey(self, key: str) -> bool:
+        self._settings.translation_hotkey = key
+        return True
+
+    def copy_screenshot(self, frame: DesktopFrame, box: Box) -> bool:
+        return False
+
+    def recognize_screenshot(self, image) -> str:
+        return ""
 
     # ------------------------------------------------------------ 配置
 

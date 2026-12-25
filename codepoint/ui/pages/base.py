@@ -21,7 +21,7 @@ from ..table_view import Column, Row, TableView
 class Page(tk.Frame):
     """页面容器：白底 + 可滚动内容区。"""
 
-    def __init__(self, master, *, pad: int = 18, bg: str = theme.BG) -> None:
+    def __init__(self, master, *, pad: int = 28, bg: str = theme.WORKSPACE) -> None:
         super().__init__(master, bg=bg)
         self._bg = bg
         self._canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
@@ -45,21 +45,21 @@ class Page(tk.Frame):
 
     def _on_content(self, _event=None) -> None:
         self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+        self._update_scrollbar()
 
     def _on_canvas(self, event) -> None:
-        # 宽度跟视口；高度取"视口高度"和"内容需要的高度"里更大的那个，
-        # 这样内容少时表格能撑满整页，内容多时又能正常滚动。
+        # 表格自带滚动，其他页面高度按实际内容自适应。
         self._canvas.itemconfigure(
             self._window, width=event.width,
-            height=max(event.height, self.content.winfo_reqheight()))
+            height=event.height if isinstance(self, TablePage) else 0)
         self._update_scrollbar()
 
     def _update_scrollbar(self) -> None:
-        self.update_idletasks()
-        need = self.content.winfo_reqheight() > self._canvas.winfo_height()
-        if need and not self._scroll.winfo_ismapped():
+        need = (not isinstance(self, TablePage) and
+                self.content.winfo_reqheight() > self._canvas.winfo_height())
+        if need and not self._scroll.winfo_manager():
             self._scroll.pack(side="right", fill="y")
-        elif not need and self._scroll.winfo_ismapped():
+        elif not need and self._scroll.winfo_manager():
             self._scroll.pack_forget()
 
     def _bind_wheel(self, on: bool) -> None:
@@ -92,21 +92,41 @@ class Page(tk.Frame):
         self._update_scrollbar()
 
 
+class Panel(tk.Frame):
+    """带有圆角边框的内容区，内部高度随子控件变化。"""
+
+    def __init__(self, master, title, pad):
+        shell = tk.Canvas(master, bg=theme.WORKSPACE, width=1, height=1,
+                          highlightthickness=0, bd=0)
+        shell.pack(fill="x", padx=pad, pady=(0, 16))
+        shell.bind("<Configure>", self._outline)
+        super().__init__(shell, bg=theme.BG)
+        self.pack(fill="x", padx=20, pady=12)
+        tk.Label(self, text=title, font=theme.F_CARD_NAME, fg=theme.TEXT,
+                 bg=theme.BG).pack(anchor="w", pady=(2, 6))
+
+    def _outline(self, event):
+        canvas = event.widget
+        canvas.delete("all")
+        widgets.rounded_rect(canvas, 1, 1, event.width-1, event.height-1, 12,
+                             fill=theme.BG, outline=theme.BORDER)
+
+
 class PageHeader(tk.Frame):
     """页面顶部：左边标题，右边按钮组。"""
 
-    def __init__(self, master, *, text: str, bg: str = theme.BG) -> None:
+    def __init__(self, master, *, text: str, bg: str = theme.WORKSPACE) -> None:
         super().__init__(master, bg=bg)
         tk.Label(self, text=text, bg=bg, fg=theme.TEXT,
-                 font=theme.F_H1).pack(side="left")
+                 font=(theme.family(), 18, "bold")).pack(side="left")
         self.actions = tk.Frame(self, bg=bg)
-        self.actions.pack(side="left", padx=(12, 0))
+        self.actions.pack(side="right")
 
     def button(self, text: str, command: Callable[[], None],
                kind: str = "Tool") -> ttk.Button:
         btn = ttk.Button(self.actions, text=text, command=command,
                          style=f"{kind}.TButton")
-        btn.pack(side="left", padx=(0, 6))
+        btn.pack(side="left", padx=(8, 0))
         return btn
 
 
@@ -126,11 +146,11 @@ class TablePage(Page):
         self._title_text = title
 
         self.header = PageHeader(self.content, text=title, bg=self._bg)
-        self.header.pack(fill="x", padx=self.pad, pady=(self.pad, 12))
+        self.header.pack(fill="x", padx=self.pad, pady=(self.pad, 20))
         self._build_actions()
 
         wrap = tk.Frame(self.content, bg=self._bg)
-        wrap.pack(fill="both", expand=True, padx=self.pad)
+        wrap.pack(fill="both", expand=True, padx=self.pad, pady=(0, self.pad))
         self.table = TableView(
             wrap, columns=self.columns,
             on_action=self.on_action, on_toggle=self.on_toggle,

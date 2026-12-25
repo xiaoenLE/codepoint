@@ -16,9 +16,25 @@ tkinter 原生控件做不出圆角/悬停/描边这类观感，所以关键处�
 from __future__ import annotations
 
 import tkinter as tk
+from tkinter import ttk
 from typing import Callable, List, Optional, Sequence
 
 from . import icons, theme
+
+
+class AutoScrollbar(ttk.Scrollbar):
+    """内容超出可视区时显示在右侧。"""
+
+    def __init__(self, master, command):
+        super().__init__(master, style="Thin.Vertical.TScrollbar", command=command)
+
+    def set(self, first, last):
+        if float(first) > 0 or float(last) < 1:
+            if not self.winfo_manager():
+                self.pack(side="right", fill="y")
+        elif self.winfo_manager():
+            self.pack_forget()
+        super().set(first, last)
 
 
 # ------------------------------------------------------------------ 圆角矩形
@@ -162,7 +178,7 @@ class ProgramCard(tk.Canvas):
                  show_switch: bool = True, selected: bool = False,
                  width: int = 640) -> None:
         super().__init__(master, height=self.HEIGHT, bd=0, highlightthickness=0,
-                         bg=theme.BG, cursor="hand2")
+                         bg=master.cget("bg"), cursor="hand2")
         self._name = name
         self._path = path
         self._icon = icon
@@ -209,8 +225,9 @@ class ProgramCard(tk.Canvas):
             self._on_click()
 
     def set_enabled(self, value: bool) -> None:
-        self._enabled = value
-        self._render()
+        if value != self._enabled:
+            self._enabled = value
+            self._render()
 
     # -------------------------------------------------- 绘制
 
@@ -239,10 +256,10 @@ class ProgramCard(tk.Canvas):
         # 右侧给开关腾地方
         right = 68 if self._show_switch else 16
         avail = w - tx - right
-        self.create_text(tx, h / 2 - 9, text=_ellipsize(self._name, avail, 11, bold=True),
+        self.create_text(tx, h / 2 - 9, text=ellipsize(self, self._name, avail, 11, bold=True),
                          anchor="w", fill=theme.TEXT if self._enabled else theme.TEXT_FAINT,
                          font=(theme.family(), 11, "bold"))
-        self.create_text(tx, h / 2 + 10, text=_ellipsize(self._path, avail, 9),
+        self.create_text(tx, h / 2 + 10, text=ellipsize(self, self._path, avail, 9),
                          anchor="w", fill=theme.TEXT_MUTED,
                          font=(theme.family(), 9))
 
@@ -252,7 +269,7 @@ class ProgramCard(tk.Canvas):
         sw_w, sw_h = 36, 20
         sx = w - sw_w - 16
         sy = (h - sw_h) / 2
-        track = theme.SUCCESS if self._enabled else "#D9DDE3"
+        track = theme.SUCCESS if self._enabled else theme.SWITCH_OFF
         rounded_rect(self, sx, sy, sx + sw_w, sy + sw_h, sw_h / 2,
                      fill=track, outline=track)
         kr = sw_h / 2 - 2
@@ -261,22 +278,23 @@ class ProgramCard(tk.Canvas):
                          fill="#FFFFFF", outline="#FFFFFF")
 
 
-def _ellipsize(text: str, max_px: float, size: int, bold: bool = False) -> str:
+def ellipsize(widget, text: str, max_px: float, size: int, bold: bool = False) -> str:
     """按像素宽度截断加省略号（tkinter 没有自动省略，长路径会把卡片撑爆）。"""
     if not text:
         return ""
     try:
-        from tkinter import font as tkfont
-
-        f = tkfont.Font(family=theme.family(), size=size,
-                        weight="bold" if bold else "normal")
-        if f.measure(text) <= max_px:
+        font = (theme.family(), size, "bold" if bold else "normal")
+        def measure(value):
+            return int(widget.tk.call("font", "measure", font, value))
+        if max_px < size:
+            return ""
+        if measure(text) <= max_px:
             return text
         ell = "…"
         lo, hi = 0, len(text)
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if f.measure(text[:mid] + ell) <= max_px:
+            if measure(text[:mid] + ell) <= max_px:
                 lo = mid
             else:
                 hi = mid - 1

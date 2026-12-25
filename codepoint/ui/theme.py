@@ -2,7 +2,7 @@
 
 一套"工具类软件"的克制配色：以蓝色为主色，绿色只用于"已开启"，
 红色只用于删除，其余都是中性灰阶。所有颜色都集中在这里，
-**其它模块一律 ``theme.XXX`` 引用**，不要再写 ``"#1B7CE8"`` 这种字面量 ——
+**其它模块一律 ``theme.XXX`` 引用**，不要再写 ``"#3864EA"`` 这种字面量 ——
 想换主题只改这一个文件。
 """
 
@@ -14,40 +14,48 @@ BRAND_TOP = "#336BF6"          # logo 渐变上（蓝）
 BRAND_BOTTOM = "#14A5C9"       # logo 渐变下（青）
 BRAND = "#2F6BF6"              # 主品牌色
 
-PRIMARY = "#1B7CE8"            # 主蓝：主按钮、导航选中、勾选框
-PRIMARY_HOVER = "#1668C6"
-PRIMARY_ACTIVE = "#1257A6"
+PRIMARY = "#3864EA"            # 主蓝：主按钮、导航选中、勾选框
+PRIMARY_HOVER = "#2B51CB"
+PRIMARY_ACTIVE = "#2244B2"
 PRIMARY_SOFT = "#EAF2FF"       # 主蓝的浅底（侧栏选中、状态徽章）
 PRIMARY_SOFT_HOVER = "#DCEAFF"
 
-DANGER = "#F5483B"             # 删除红叉
+DANGER = "#DD465E"             # 删除红叉
 DANGER_HOVER = "#DC3627"
 DANGER_SOFT = "#FDECEA"        # 危险色的浅底（垃圾桶按钮底色）
 
 WARNING = "#F5891F"            # 取消/次要动作橙
 WARNING_HOVER = "#DC760C"
 
-SUCCESS = "#2FB344"            # 开关打开
-SUCCESS_HOVER = "#28993A"      # 开关打开 + 鼠标悬停
-SUCCESS_SOFT = "#E8F7EA"
+SUCCESS = "#13A780"            # 开关打开
+SUCCESS_HOVER = "#078564"      # 开关打开 + 鼠标悬停
+SUCCESS_SOFT = "#E3F7F2"
 
-SWITCH_OFF = "#D9DDE3"         # 开关关闭时的底槽
+SWITCH_OFF = "#C9D2E1"         # 开关关闭时的底槽
 SWITCH_OFF_HOVER = "#C6CBD3"
 SWITCH_DISABLED = "#E7EAEF"    # 开关被禁用（例如功能不支持）
 
 # ------------------------------------------------------------------ 灰阶
 
 BG = "#FFFFFF"                 # 主背景
-SIDEBAR_BG = "#FFFFFF"
-BORDER = "#E9ECF1"             # 分隔线/卡片边
+WORKSPACE = "#F4F6FB"
+SIDEBAR_BG = "#142039"
+SIDEBAR_HOVER = "#223354"
+SIDEBAR_TEXT = "#CDD7EC"
+SIDEBAR_MUTED = "#90A4C6"
+SIDEBAR_LINE = "#2D3B57"
+SIDEBAR_ON = "#71E6C2"
+VIOLET = "#8055CC"
+VIOLET_SOFT = "#F1ECFF"
+BORDER = "#DFE5F0"             # 分隔线/卡片边
 BORDER_STRONG = "#D7DCE4"
 HOVER = "#F4F6F9"              # 行/条目 hover
-SUNKEN = "#F7F8FA"             # 输入框底（浅灰填充）
-SUNKEN_HOVER = "#F1F3F7"
+SUNKEN = "#F1F4FA"             # 输入框底（浅灰填充）
+SUNKEN_HOVER = "#E5EBF6"
 
-TEXT = "#1F2329"               # 主文字
-TEXT_BODY = "#3D444D"
-TEXT_MUTED = "#8A919C"         # 次要文字（路径、表头）
+TEXT = "#15223D"               # 主文字
+TEXT_BODY = "#34445F"
+TEXT_MUTED = "#667692"         # 次要文字（路径、表头）
 TEXT_FAINT = "#AEB4BD"         # 更弱的提示（空状态）
 TEXT_ON_PRIMARY = "#FFFFFF"
 
@@ -55,7 +63,7 @@ TEXT_ON_PRIMARY = "#FFFFFF"
 
 TOPBAR_H = 54                  # 顶栏高度
 TOPBAR_BG = "#FFFFFF"
-CONTENT_MAX_WIDTH = 860        # 内容定宽居中：窗口拉宽时两侧留白，内容不散
+CONTENT_MAX_WIDTH = 1000        # 内容定宽居中：窗口拉宽时两侧留白，内容不散
 
 CARD_RADIUS = 8
 CARD_PAD = 12

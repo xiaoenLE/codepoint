@@ -1,36 +1,18 @@
-"""主窗口 —— 顶部导航 + 单列内容。
-
-    ┌────────────────────────────────────────────────────────────────┐
-    │  ◔ 码点助手     程序列表  标点符号  快捷输入  常规设置  关于    [● 开] │ ← 顶栏
-    ├────────────────────────────────────────────────────────────────┤
-    │            ┌────────── 内容（定宽居中，最长 860）──────────┐          │
-    │            │                                              │          │
-    │            │            当前页面                          │          │
-    │            │                                              │          │
-    │            └──────────────────────────────────────────────┘          │
-    │                                                        V1.0.0  │
-    └────────────────────────────────────────────────────────────────┘
-
-设计取向：
-  · 导航放顶上、内容单列居中 —— 长列表（程序卡片、规则表）都在一列里，
-    视线不用左右横跳；窗口拉宽时内容不会散架，只会两侧留白。
-  · 导航项本身就是"页面"，没有二级 Tab，层级只有一层。
-  · 全局开关常驻右上角，任何时候一眼能看到"现在是开还是关"。
-
-它只负责"把页面摆好、把事件转发到位"，业务一律通过 ``AppFacade`` 调用。
-"""
+"""侧栏导航、按需创建的工作区与后台事件分发。"""
 
 from __future__ import annotations
 
 from functools import partial
+from pathlib import Path
 import tkinter as tk
 from typing import Callable, Dict, Optional, Tuple
 
-from .. import APP_DISPLAY_NAME, __author__, __version__
-from ..iconmaker import brand_png_base64
+from .. import APP_DISPLAY_NAME
 from . import theme, widgets
 from ..core import window_geom as geom
 from .bridge import UiBridge
+from .history_window import HistoryWindow
+from .translation_window import TranslationWindow
 from .card import CardLook, CardWindow
 from .pages.about_page import AboutPage
 from .pages.base import Page
@@ -41,11 +23,13 @@ from .pages.rules_page import PunctuationPage
 from .ports import AppFacade
 from .styles import install_styles
 
-# 导航项 = 页面（顺序即顶栏顺序）
+# 导航项 = 页面（顺序即侧栏顺序）
 PAGE_HOME = "home"
 PAGE_RULES = "rules"
 PAGE_QUICK = "quick"
 PAGE_GENERAL = "general"
+PAGE_TOOLS = "tools"
+PAGE_AI = "ai"
 PAGE_ABOUT = "about"
 
 NAV_ITEMS = (
@@ -53,14 +37,18 @@ NAV_ITEMS = (
     (PAGE_RULES, "标点符号"),
     (PAGE_QUICK, "快捷输入"),
     (PAGE_GENERAL, "常规设置"),
-    (PAGE_ABOUT, "关于"),
+    (PAGE_TOOLS, "截图与翻译"),
+    (PAGE_AI, "AI 补全"),
+    (PAGE_ABOUT, "使用帮助"),
 )
 
 _PAGE_FACTORIES = {
     PAGE_HOME: HomePage,
-    PAGE_RULES: partial(PunctuationPage, title="标点符号表"),
-    PAGE_QUICK: partial(QuickActionPage, title="快捷输入列表"),
+    PAGE_RULES: partial(PunctuationPage, title="标点符号"),
+    PAGE_QUICK: partial(QuickActionPage, title="快捷输入"),
     PAGE_GENERAL: GeneralPage,
+    PAGE_TOOLS: partial(GeneralPage, section=PAGE_TOOLS),
+    PAGE_AI: partial(GeneralPage, section=PAGE_AI),
     PAGE_ABOUT: AboutPage,
 }
 
@@ -92,6 +80,10 @@ class MainWindow:
         # （用户报障原话："到右下角，有时不能拖出来"）。
         self._area_fn = area_fn
         self._card: Optional[CardWindow] = None
+        self._history: Optional[HistoryWindow] = None
+        self._screenshot: Optional[ScreenshotWindow] = None
+        self._translation: Optional[TranslationWindow] = None
+        self._screenshot_job = None
         self._pump_job: Optional[str] = None
         self._sync_job: Optional[str] = None
         self._nav: Dict[str, _NavButton] = {}
@@ -109,9 +101,8 @@ class MainWindow:
         self._set_icon(icon_path)
 
         install_styles(self.root)
-        self._logo = tk.PhotoImage(data=brand_png_base64(26))
-        self._footer_logo = tk.PhotoImage(data=brand_png_base64(14))
-        self._build()
+        if not self._start_hidden:
+            self.show_page(PAGE_HOME)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<Control-q>", lambda _e: self._facade.quit())
@@ -126,7 +117,7 @@ class MainWindow:
         - 位置和尺寸一律过一遍夹取：比工作区大就缩小，越界就拉回来。
           "窗口不见了 / 拖不出来"全是漏了这一步的结果。
         """
-        w, h = 960, 680
+        w, h = 1040, 720
         area = self._area()
         if area is not None:
             x, y, w, h = geom.centered(area, w, h)
@@ -182,76 +173,82 @@ class MainWindow:
     # ------------------------------------------------------------ 构建
 
     def _build(self) -> None:
-        self._build_topbar()
-        tk.Frame(self.root, bg=theme.BORDER, height=1).pack(fill="x")
+        bg = theme.SIDEBAR_BG
+        rail = tk.Frame(self.root, bg=bg, width=196)
+        rail.pack(side="left", fill="y")
+        rail.pack_propagate(False)
+        brand = tk.Frame(rail, bg=bg)
+        brand.pack(fill="x", padx=20, pady=(24, 22))
+        self._logo = tk.PhotoImage(file=str(Path(__file__).with_name("brand.png")))
+        tk.Label(brand, image=self._logo, bg=bg, bd=0).pack(side="left", padx=(0, 11))
+        tk.Label(brand, text=APP_DISPLAY_NAME, font=theme.F_BRAND, bg=bg,
+                 fg=theme.BG).pack(anchor="w")
+        tk.Label(brand, text="CodePoint", font=("Segoe UI", 9), bg=bg,
+                 fg=theme.SIDEBAR_MUTED).pack(anchor="w")
 
-        # 单列内容：宽度定死 + 居中，窗口再宽内容也不散
-        self.stage = tk.Frame(self.root, bg=theme.BG, width=theme.CONTENT_MAX_WIDTH)
-        self.stage.pack(side="top", fill="both", expand=True)
-        self.stage.pack_propagate(False)
-        self._column = tk.Frame(self.root, bg=theme.BG, width=theme.CONTENT_MAX_WIDTH)
-        self._column.place(in_=self.stage, relx=0.5, rely=0, anchor="n",
-                           width=theme.CONTENT_MAX_WIDTH, relheight=1.0)
-
-        self._footer = _Footer(self.root, logo=self._footer_logo)
-        self._footer.pack(side="bottom", fill="x")
-
-        self._sync_switch()
-        if not self._start_hidden:
-            self.show_page(PAGE_HOME)
-
-    def _build_topbar(self) -> None:
-        bar = tk.Frame(self.root, bg=theme.TOPBAR_BG, height=theme.TOPBAR_H)
-        bar.pack(fill="x")
-        bar.pack_propagate(False)
-
-        # 左：品牌
-        brand = tk.Frame(bar, bg=theme.TOPBAR_BG, cursor="hand2")
-        brand.pack(side="left", padx=(16, 22))
-        logo = tk.Canvas(brand, width=26, height=26, bg=theme.TOPBAR_BG,
-                         highlightthickness=0, bd=0)
-        logo.pack(side="left")
-        logo.create_image(13, 13, image=self._logo)
-        name = tk.Label(brand, text=APP_DISPLAY_NAME, bg=theme.TOPBAR_BG,
-                        fg=theme.TEXT, font=theme.F_BRAND)
-        name.pack(side="left", padx=(8, 0))
-        for w in (brand, logo, name):
-            w.bind("<Button-1>", lambda _e: self.show_page(PAGE_HOME))
-
-        # 中：导航
-        self._nav_holder = tk.Frame(bar, bg=theme.TOPBAR_BG)
-        self._nav_holder.pack(side="left", fill="y")
+        state = tk.Frame(rail, bg=bg)
+        state.pack(side="bottom", fill="x", padx=22, pady=(16, 22))
+        self.switch = widgets.ToggleSwitch(state, value=self._facade.is_global_enabled(),
+                                            command=self._on_global_switch, bg=bg)
+        self.switch.pack(side="right")
+        self.switch_label = tk.Label(state, bg=bg, font=theme.F_BODY)
+        self.switch_label.pack(side="left")
+        tk.Frame(rail, bg=theme.SIDEBAR_LINE, height=1).pack(side="bottom", fill="x", padx=18)
+        glyphs = {PAGE_HOME: "\ue71d", PAGE_RULES: "\ue8d2", PAGE_QUICK: "\ue945",
+                  PAGE_GENERAL: "\ue713", PAGE_TOOLS: "\ue722", PAGE_AI: "\ue950",
+                  PAGE_ABOUT: "\ue897"}
         for key, text in NAV_ITEMS:
-            btn = _NavButton(self._nav_holder, text=text,
+            if key in (PAGE_HOME, PAGE_GENERAL):
+                tk.Label(rail, text="工作区" if key == PAGE_HOME else "偏好设置",
+                         font=theme.F_SMALL, fg=theme.SIDEBAR_MUTED, bg=bg).pack(
+                             anchor="w", padx=25, pady=(16 if key == PAGE_GENERAL else 0, 6))
+            btn = _NavButton(rail, text=text, glyph=glyphs[key],
                              command=lambda k=key: self.show_page(k))
-            btn.pack(side="left", padx=(0, 4))
+            if key == PAGE_ABOUT:
+                btn.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
+            else:
+                btn.pack(fill="x", padx=12, pady=2)
             self._nav[key] = btn
 
-        # 右：全局开关
-        right = tk.Frame(bar, bg=theme.TOPBAR_BG)
-        right.pack(side="right", padx=(0, 18))
-        self.switch = widgets.ToggleSwitch(
-            right, value=self._facade.is_global_enabled(),
-            command=self._on_global_switch, bg=theme.TOPBAR_BG)
-        self.switch.pack(side="right")
-        self.switch_label = tk.Label(right, text="", bg=theme.TOPBAR_BG,
-                                     fg=theme.TEXT_MUTED, font=theme.F_BODY)
-        self.switch_label.pack(side="right", padx=(0, 8))
+        self.stage = tk.Frame(self.root, bg=theme.WORKSPACE)
+        self.stage.pack(fill="both", expand=True)
+        self._column = tk.Frame(self.stage, bg=theme.WORKSPACE)
+        self._column.place(relx=.5, anchor="n", relheight=1)
+        self.stage.bind("<Configure>", lambda e: self._column.place_configure(
+            width=min(e.width, theme.CONTENT_MAX_WIDTH)))
+        self._compact = False
+        self.root.bind("<Configure>", lambda e: self._resize(rail, brand, state, e))
 
-    # ------------------------------------------------------------ 页面切换
+    def _resize(self, rail, brand, state, event):
+        if event.widget is self.root:
+            width = 164 if event.width < 880 else 196
+            if int(rail["width"]) != width:
+                rail.configure(width=width)
+            compact = event.height < 590
+            if self._compact != compact:
+                self._compact = compact
+                brand.pack_configure(pady=(8, 6) if compact else (24, 22))
+                state.pack_configure(pady=7 if compact else (16, 22))
+                for key, button in self._nav.items():
+                    if key != PAGE_ABOUT:
+                        button.pack_configure(pady=0 if compact else 2)
 
     def show_page(self, page: str) -> None:
+        if not self._nav:
+            self._build()
         if page not in _PAGE_FACTORIES:
             page = PAGE_HOME
         previous = self._pages.get(self._page)
         target = self._pages.get(page)
         if target is None:
-            target = self._pages[page] = _PAGE_FACTORIES[page](self._column, self._facade)
+            options = {"open_tools": lambda: self.show_page(PAGE_TOOLS)} if page == PAGE_HOME else {}
+            target = self._pages[page] = _PAGE_FACTORIES[page](self._column, self._facade, **options)
         self._page = page
         for key, btn in self._nav.items():
             btn.set_active(key == page)
 
         if previous is not None and previous is not target:
+            self.root.focus_set()
             previous.place_forget()
             if isinstance(previous, HomePage):
                 previous.stop()
@@ -276,15 +273,17 @@ class MainWindow:
         self._sync_switch()
 
     def _sync_switch(self) -> None:
+        if not self._nav:
+            return
         value = self._facade.is_global_enabled()
         self.switch.set_value(value)
         self.switch_label.configure(text="已开启" if value else "已暂停",
-                                    fg=theme.SUCCESS if value else theme.TEXT_MUTED)
+                                    fg=theme.SIDEBAR_ON if value else theme.SIDEBAR_MUTED)
 
     # ------------------------------------------------------------ 生命周期
 
-    def run(self) -> None:
-        self._pump()
+    def run(self, first=None) -> None:
+        self._pump(first)
         self._periodic_sync()
         self.root.mainloop()
 
@@ -327,7 +326,7 @@ class MainWindow:
             pass
 
     def destroy(self) -> None:
-        for job in (self._pump_job, self._sync_job):
+        for job in (self._pump_job, self._sync_job, self._screenshot_job):
             if job:
                 try:
                     self.root.after_cancel(job)
@@ -341,8 +340,11 @@ class MainWindow:
         except Exception:      # noqa: BLE001
             pass
 
-    def _pump(self) -> None:
-        for event in self._bridge.poll():
+    def _pump(self, first=None) -> None:
+        events = self._bridge.poll()
+        if first is not None:
+            events.insert(0, first)
+        for event in events:
             try:
                 self._handle_event(event)
             except Exception:      # noqa: BLE001
@@ -372,6 +374,41 @@ class MainWindow:
                 )
         elif kind == UiBridge.CARD_HIDE:
             self._hide_card()
+        elif kind == UiBridge.TRANSLATE_SELECTION:
+            if self.root.grab_current() is None and event.get("current")():
+                if self._translation and self._translation.winfo_exists():
+                    self._translation.destroy()
+                self._translation = TranslationWindow(self.root, self._facade,
+                                                      selection=event.get("text"), area=self._area())
+        elif kind == UiBridge.SCREENSHOT:
+            if self._screenshot and self._screenshot.winfo_exists():
+                self._screenshot.cancel()
+            elif not self._screenshot_job and self.root.grab_current() is None:
+                # 让托盘菜单的消失动画结束后再抓屏。
+                if event.get("from_tray"):
+                    self._screenshot_job = self.root.after(200, self._start_screenshot, event)
+                else:
+                    self._start_screenshot(event)
+        elif kind == UiBridge.SCREENSHOT_HIDE:
+            if self._screenshot_job:
+                self.root.after_cancel(self._screenshot_job)
+                self._screenshot_job = None
+            if self._screenshot and self._screenshot.winfo_exists():
+                self._screenshot.destroy()
+        elif kind == UiBridge.HISTORY_SHOW:
+            if self._screenshot and self._screenshot.winfo_exists():
+                return
+            if self._history and self._history.winfo_exists():
+                self._history.cancel()
+            elif event.get("current")() and self.root.grab_current() is None:
+                self._history = HistoryWindow(self.root, self._facade.history,
+                                              event.get("finish"), self._area())
+        elif kind == UiBridge.HISTORY_CHANGED:
+            if self._history and self._history.winfo_exists():
+                self._history.refresh(preserve=True)
+        elif kind == UiBridge.HISTORY_HIDE:
+            if self._history and self._history.winfo_exists():
+                self._history.destroy()
         elif kind == UiBridge.SETTINGS_CHANGED:
             self.refresh_all()
         elif kind == UiBridge.SHOW_WINDOW:
@@ -382,6 +419,19 @@ class MainWindow:
             self.hide()
         elif kind == UiBridge.QUIT:
             self.destroy()
+
+    def _start_screenshot(self, event) -> None:
+        self._screenshot_job = None
+        if not self._facade.is_global_enabled():
+            return
+        try:
+            from .screenshot_window import ScreenshotWindow
+            with event.get("capture")() as (frame, area):
+                self._screenshot = ScreenshotWindow(self.root, frame, area,
+                                                     self._facade.copy_screenshot,
+                                                     event.get("restore"), self._facade)
+        except (OSError, MemoryError, tk.TclError):
+            self._facade.notify("截图失败", "无法获取桌面，请关闭受保护的窗口或稍后重试。")
 
     # ------------------------------------------------------------ 补全预览窗
 
@@ -431,53 +481,42 @@ class MainWindow:
 # ------------------------------------------------------------------ 部件
 
 
-class _NavButton(tk.Frame):
-    """顶栏导航项。选中：深色字 + 底部蓝色横线；悬停：浅灰底。"""
+class _NavButton(tk.Canvas):
+    """侧栏入口。"""
 
-    PAD_X = 14
+    def __init__(self, master, *, text, glyph, command):
+        super().__init__(master, height=42, width=1, highlightthickness=0, bd=0,
+                         bg=theme.SIDEBAR_BG, cursor="hand2", takefocus=True)
+        self._active = self._hover = False
+        self._text, self._glyph = text, glyph
+        self.bind("<Configure>", self._draw)
+        for sequence in ("<Button-1>", "<Return>", "<space>"):
+            self.bind(sequence, lambda e: command())
+        self.bind("<Enter>", lambda e: self._highlight(True))
+        self.bind("<Leave>", lambda e: self._highlight(False))
+        self.bind("<FocusIn>", self._draw)
+        self.bind("<FocusOut>", self._draw)
 
-    def __init__(self, master, *, text: str, command: Callable[[], None]) -> None:
-        super().__init__(master, bg=theme.TOPBAR_BG, cursor="hand2")
-        self._label = tk.Label(self, text=text, bg=theme.TOPBAR_BG,
-                               fg=theme.TEXT_MUTED, font=theme.F_TAB)
-        self._label.pack(padx=self.PAD_X, expand=True)
-        self._underline = tk.Frame(self, bg=theme.PRIMARY, height=2)
-        self._active = False
-        for w in (self, self._label):
-            w.bind("<Button-1>", lambda _e: command())
-            w.bind("<Enter>", lambda _e: self._hover(True))
-            w.bind("<Leave>", lambda _e: self._hover(False))
+    def _highlight(self, on):
+        self._hover = on
+        self._draw()
 
-    def _hover(self, on: bool) -> None:
-        if self._active:
-            return
-        self._label.configure(fg=theme.TEXT_BODY if on else theme.TEXT_MUTED)
+    def set_active(self, active):
+        if self._active != active:
+            self._active = active
+            self._draw()
 
-    def set_active(self, active: bool) -> None:
-        self._active = active
-        self._label.configure(fg=theme.TEXT if active else theme.TEXT_MUTED,
-                              font=theme.F_TAB)
-        if active:
-            self._underline.pack(fill="x", side="bottom")
-        else:
-            self._underline.pack_forget()
-
-
-class _Footer(tk.Frame):
-    """底部一行：版本 + 一句话说明。"""
-
-    def __init__(self, master, *, logo: tk.PhotoImage) -> None:
-        super().__init__(master, bg=theme.BG, height=30)
-        row = tk.Frame(self, bg=theme.BG)
-        row.pack(pady=(0, 8))
-        holder = tk.Canvas(row, width=14, height=14, bg=theme.BG,
-                           highlightthickness=0, bd=0)
-        holder.pack(side="left", padx=(0, 6))
-        holder.create_image(7, 7, image=logo)
-        tk.Label(row, text=f"V{__version__}   ·   由 {__author__} 制作",
-                 bg=theme.BG, fg=theme.TEXT_MUTED,
-                 font=theme.F_SMALL).pack(side="left")
+    def _draw(self, event=None):
+        self.delete("all")
+        focus = self.focus_get() is self
+        if self._active or self._hover or focus:
+            color = theme.PRIMARY if self._active else theme.SIDEBAR_HOVER
+            widgets.rounded_rect(self, 1, 1, self.winfo_width()-1, 41, 9,
+                                 fill=color, outline=theme.SIDEBAR_TEXT if focus else color)
+        fg = theme.BG if self._active or self._hover else theme.SIDEBAR_TEXT
+        self.create_text(24, 21, text=self._glyph, font=("Segoe MDL2 Assets", 13), fill=fg)
+        self.create_text(46, 21, text=self._text, font=theme.F_NAV, anchor="w", fill=fg)
 
 
 __all__ = ["MainWindow", "NAV_ITEMS", "PAGE_HOME", "PAGE_RULES", "PAGE_QUICK",
-           "PAGE_GENERAL", "PAGE_ABOUT"]
+           "PAGE_GENERAL", "PAGE_TOOLS", "PAGE_AI", "PAGE_ABOUT"]

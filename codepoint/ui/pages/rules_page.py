@@ -1,8 +1,4 @@
-"""「标点符号」页 —— 标点映射列表。
-
-列：启 / 英文字符 / 操作（红色 ✕ 删除）。
-点「启」列的勾选框切换启用；点英文字符那一格直接编辑。
-"""
+"""输入标点与替换字符均可点击编辑。"""
 
 from __future__ import annotations
 
@@ -17,25 +13,23 @@ from ..dialogs import PunctuationDialog, ask_confirm
 class PunctuationPage(TablePage):
     """英文标点符号列表。"""
 
-    # 三列：启 / 英文字符（要输出成什么） / 操作
-    # 全角那一侧不单独占一列，点这一行就能看到并修改它
     columns = (
-        Column("checkbox", "启", 60),
-        Column("char", "英文字符", 200),
-        Column("gap", "", 0, stretch=True),      # 弹性空白：把"操作"顶到最右边
+        Column("checkbox", "启用", 66),
+        Column("source", "输入标点", 156),
+        Column("char", "替换为", 0, stretch=True),
         Column("action", "操作", 84, align="e"),
     )
 
     def _build_actions(self) -> None:
-        self.header.button("增加+", self._add)
-        self.header.button("恢复默认", self._reset)
+        self.header.button("恢复默认", self._reset, kind="Ghost")
+        self.header.button("＋ 添加规则", self._add)
 
     # ------------------------------------------------------------ 数据
 
     def rows(self) -> List[Row]:
         return [
             Row(rid=str(i),
-                cells=["☑" if r.enabled else "☐", r.halfwidth, "", "✕"],
+                cells=["☑" if r.enabled else "☐", r.fullwidth, r.halfwidth, "✕"],
                 enabled=r.enabled)
             for i, r in enumerate(self.facade.get_settings().punctuation_rules)
         ]
@@ -68,7 +62,7 @@ class PunctuationPage(TablePage):
         index = _index_of(rid, len(rules))
         if index is None:
             return
-        if column != "char":
+        if column not in ("source", "char"):
             return
         edited = PunctuationDialog(self.winfo_toplevel(), rule=rules[index]).show()
         if edited is not None:

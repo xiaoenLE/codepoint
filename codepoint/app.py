@@ -19,6 +19,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -27,6 +28,8 @@ from urllib.error import HTTPError
 from . import APP_NAME, APP_DISPLAY_NAME, __version__
 from .core import portable
 from .core.card import Card
+from .core.clip import Clip
+from .core.screenshot import Box, DesktopFrame
 from .core.config import ConfigPaths, resolve_config_dir
 from .core.defaults import text_conversion_map
 from .core.events import ImeSnapshot, WindowInfo
@@ -35,10 +38,11 @@ from .core.storage import SettingsStore
 from .iconmaker import ensure_icon
 from .platform_win import autostart as autostart_mod
 from .platform_win import clipboard as clipboard_io
+from .platform_win import clipboard_history as history_io, keylayout
 from .platform_win import foreground, ime as ime_mod, input_simulator, last_input, privilege
 from .platform_win import editor_context, focus_state
 from .platform_win import processes
-from .platform_win import screen
+from .platform_win import screen, screenshot, ocr, user_secret
 from .platform_win.clipboard_listener import ClipboardListener
 from .platform_win.hotkey import HotkeyManager
 from .platform_win.keyboard_hook import KeyboardHook
@@ -47,6 +51,7 @@ from .platform_win.message_loop import MessageWindow
 from .platform_win.single_instance import SingleInstance
 from .platform_win.tray import TrayIcon, TrayMenuItem
 from .services.clipboard_filter import ClipboardPunctuationFilter
+from .services.clipboard_history import ClipboardHistory
 from .services.ai_provider import (
     MAX_AUTO_LINES, AiConfigurationError, AiOutputIncomplete, FimUnsupported, MockCompleter,
     ProbeResult, create_completer, probe,
@@ -57,7 +62,6 @@ from .services.pipeline import KeyboardPipeline
 from .services.app_filter import AppFilter
 from .ui.bridge import NullBridge, UiBridge
 from .ui.indicator import IndicatorNotifier
-from .ui.main_window import MainWindow
 
 log = logging.getLogger("codepoint")
 
@@ -66,10 +70,14 @@ CMD_SHOW = 1001
 CMD_TOGGLE = 1002
 CMD_SETTINGS = 1003
 CMD_QUIT = 1004
+CMD_SCREENSHOT = 1005
 
 HOTKEY_TOGGLE = 1
 #: 选中文本 → AI 生成。和总开关分开注册，禁用一个不影响另一个。
 HOTKEY_AI = 2
+HOTKEY_HISTORY = 3
+HOTKEY_SCREENSHOT = 4
+HOTKEY_TRANSLATE = 5
 
 # 生效范围的原因码 → 界面上那句人话（界面只看到这一层，不知道内部枚举）
 _SCOPE_HINT: Dict[str, str] = {
@@ -256,7 +264,7 @@ class App:
         self.start_hidden = start_hidden
 
         self.paths = ConfigPaths(resolve_config_dir(config_dir))
-        self.store = SettingsStore(self.paths)
+        self.store = SettingsStore(self.paths, secret_codec=user_secret)
         loaded, self.load_error = self.store.load()
         self.settings: Settings = loaded
         # 开机自启状态以**注册表**为准，不以配置文件为准。
@@ -280,12 +288,16 @@ class App:
         self._tray: Optional[TrayIcon] = None
         self._hotkeys: Optional[HotkeyManager] = None
         self._clipboard_listener: Optional[ClipboardListener] = None
+        self.history = ClipboardHistory()
+        self._grabbing = False
         self._clipboard_filter = ClipboardPunctuationFilter(self.settings.enable_clipboard_replace)
         self._clipboard_ready = threading.Event()
         self._clipboard_worker: Optional[threading.Thread] = None
         self._ticker: Optional[threading.Thread] = None
         self._stop = threading.Event()
-        self._window: Optional[MainWindow] = None
+        self._window = None
+        self._native_translation = None
+        self._waiting_for_ui = False
         self._pipeline: Optional[KeyboardPipeline] = None
         #: 「生效范围」判定器。AI 补全要往**别人家的窗口**里注入 Ctrl+C / Shift+Up，
         #: 所以动手前必须先问它一句：当前这个程序算不算受管程序。
@@ -329,9 +341,11 @@ class App:
             return False
         self._setup_pipeline()
         self._install_hook()
+        self._waiting_for_ui = not self.headless
         self._setup_tray()
         self._setup_hotkeys()
         self._setup_clipboard()
+        self._setup_native_translation()
         self._start_tickers()
         self._warn_if_not_admin()
         return True
@@ -347,16 +361,24 @@ class App:
                 self.shutdown()
             return 0
 
-        self._window = MainWindow(
-            self, self.bridge,
-            positioner=_caret_positioner,
-            icon_path=self.icon_path,
-            start_hidden=self.start_hidden,
-            area_fn=_screen_work_area,
-        )
         try:
-            self._window.run()
+            first = None
+            if self.start_hidden or self.settings.start_hidden:
+                self._waiting_for_ui = True
+                first = self.bridge.wait_for_window()
+                if first.kind == UiBridge.QUIT:
+                    return 0
+
+            from .ui.main_window import MainWindow
+            self._window = MainWindow(
+                self, self.bridge, positioner=_caret_positioner,
+                icon_path=self.icon_path, start_hidden=self.start_hidden,
+                area_fn=_screen_work_area,
+            )
+            self._waiting_for_ui = False
+            self._window.run(first)
         finally:
+            self._waiting_for_ui = False
             self.shutdown()
         return 0
 
@@ -375,8 +397,15 @@ class App:
         if self._stop.is_set():
             return
         self._stop.set()
+        if self._waiting_for_ui:
+            self.bridge.publish(UiBridge.QUIT)
         self._clipboard_ready.set()
         self._ai_cancel.set()
+        if self._native_translation is not None:
+            try:
+                self._native_translation.close()
+            except (OSError, RuntimeError, TimeoutError):
+                log.warning("翻译面板退出超时")
         log.info("退出中…")
         try:
             # 退出阶段把跨线程等待压到 1 秒：消息线程万一卡住（比如钩子回调
@@ -430,6 +459,15 @@ class App:
             logging.getLogger("codepoint").setLevel(logging.INFO)
         except Exception:      # noqa: BLE001
             pass
+
+    def _setup_native_translation(self) -> None:
+        if self.headless or not self.settings.translation_hotkey_enabled:
+            return
+        try:
+            from .platform_win.translation_panel import TranslationPanel
+            self._native_translation = TranslationPanel(self.get_settings)
+        except (OSError, RuntimeError, TimeoutError, AttributeError):
+            log.warning("原生划词面板不可用，使用通用翻译窗口")
 
     def _setup_services(self) -> None:
         self._clipboard_filter.configure(
@@ -551,12 +589,68 @@ class App:
     def _setup_hotkeys(self) -> None:
         if self._message_window is None:
             return
-        self._hotkeys = HotkeyManager(self._message_window, self._on_hotkey)
+        if self._hotkeys is None:
+            self._hotkeys = HotkeyManager(self._message_window, self._on_hotkey)
+        else:
+            self._hotkeys.unregister_all()
         if self.settings.toggle_hotkey:
             ok = self._hotkeys.register_text(HOTKEY_TOGGLE, self.settings.toggle_hotkey)
             if not ok:
                 log.warning("热键 %s 注册失败（可能已被占用）", self.settings.toggle_hotkey)
         self._register_ai_hotkey()
+        if self.settings.clipboard_history_enabled and not self.headless:
+            key = self.settings.clipboard_history_hotkey
+            if not self._register_tool_key(HOTKEY_HISTORY, key):
+                self._notify_safe("剪贴板历史热键不可用", f"请在常规设置中更换 {key}。")
+        if self.settings.screenshot_hotkey_enabled and not self.headless:
+            key = self.settings.screenshot_hotkey
+            if not self._register_tool_key(HOTKEY_SCREENSHOT, key):
+                self._notify_safe("截图热键不可用", f"请在常规设置中更换 {key}，或从托盘菜单截图。")
+        if self.settings.translation_hotkey_enabled and not self.headless:
+            key = self.settings.translation_hotkey
+            if not self._register_tool_key(HOTKEY_TRANSLATE, key):
+                self._notify_safe("划词翻译热键不可用", f"请在常规设置中更换 {key}。")
+
+    def _register_tool_key(self, hotkey_id: int, key: str) -> bool:
+        parsed = keylayout.parse_hotkey(key)
+        reserved = ["Ctrl+C", "Ctrl+X", "Ctrl+V", self.settings.toggle_hotkey, self.settings.ai_hotkey]
+        tools = {HOTKEY_HISTORY: self.settings.clipboard_history_hotkey,
+                 HOTKEY_SCREENSHOT: self.settings.screenshot_hotkey,
+                 HOTKEY_TRANSLATE: self.settings.translation_hotkey}
+        # 旧版本升级，已配置的热键优先于新增默认值。重新录制时检查全部组合。
+        for other_id, other_key in tools.items():
+            if other_id < hotkey_id or (other_id != hotkey_id and key != tools[hotkey_id]):
+                reserved.append(other_key)
+        if not parsed or any(parsed == keylayout.parse_hotkey(k) for k in reserved):
+            return False
+        return bool(self._hotkeys and self._hotkeys.register(hotkey_id, *parsed))
+
+    def set_translation_hotkey(self, key: str) -> bool:
+        if not self._register_tool_key(HOTKEY_TRANSLATE, key):
+            self.resume_hotkeys()
+            return False
+        if not self.settings.translation_hotkey_enabled:
+            self._hotkeys.unregister(HOTKEY_TRANSLATE)
+        self.settings.translation_hotkey = key
+        return True
+
+    def set_screenshot_hotkey(self, key: str) -> bool:
+        if not self._register_tool_key(HOTKEY_SCREENSHOT, key):
+            self.resume_hotkeys()
+            return False
+        if not self.settings.screenshot_hotkey_enabled:
+            self._hotkeys.unregister(HOTKEY_SCREENSHOT)
+        self.settings.screenshot_hotkey = key
+        return True
+
+    def set_history_hotkey(self, key: str) -> bool:
+        if not self._register_tool_key(HOTKEY_HISTORY, key):
+            self.resume_hotkeys()
+            return False
+        if not self.settings.clipboard_history_enabled:
+            self._hotkeys.unregister(HOTKEY_HISTORY)
+        self.settings.clipboard_history_hotkey = key
+        return True
 
     def _register_ai_hotkey(self) -> None:
         """注册「选中文本 → AI」热键。不满足条件就注销，不留一个哑热键。"""
@@ -578,7 +672,8 @@ class App:
         self._clipboard_listener = ClipboardListener(
             self._message_window, self._on_clipboard_changed
         )
-        self._clipboard_listener.install()
+        if not self._clipboard_listener.install():
+            self._notify_safe("剪贴板监听失败", "请重启码点助手后重试。")
         self._clipboard_worker = threading.Thread(
             target=self._clipboard_loop, name="codepoint-clipboard", daemon=True
         )
@@ -651,6 +746,85 @@ class App:
         elif hotkey_id == HOTKEY_AI:
             # ⚠ 这里是**消息线程**：只派发，绝不做复制/请求/等待。
             self._start_ai_from_selection()
+        elif hotkey_id == HOTKEY_SCREENSHOT and self.settings.screenshot_hotkey_enabled:
+            self._request_screenshot(foreground.foreground_hwnd())
+        elif hotkey_id == HOTKEY_TRANSLATE and self.settings.translation_hotkey_enabled:
+            if self.settings.global_enabled and not self.headless:
+                target = focus_state.query()
+                threading.Thread(target=self._translate_selection, args=(target,),
+                                 name="codepoint-selection-translate", daemon=True).start()
+        elif hotkey_id == HOTKEY_HISTORY and self.settings.clipboard_history_enabled:
+            if not self.settings.global_enabled:
+                self._notify_safe("码点助手已暂停", "请先恢复功能再打开剪贴板历史。")
+                return
+            target = focus_state.query()
+            if self._pipeline is not None:
+                self._pipeline.cancel_pending()
+            self.bridge.publish(UiBridge.HISTORY_SHOW,
+                                current=lambda: self._can_paste(target),
+                                finish=lambda item: self._finish_history(target, item))
+
+    def _translate_selection(self, target) -> None:
+        """优先只读获取选区，不抓取周围代码，不改写编辑器。"""
+        if not self._ai_busy.acquire(blocking=False):
+            self._notify_safe("暂时无法取词", "请等待当前任务结束后重试。")
+            return
+        try:
+            window = foreground.query(target.hwnd, include_title=False)
+            if (not target.hwnd or not window.pid or window.pid == os.getpid()
+                    or target.menu_open or not target.looks_editable):
+                self._notify_safe("划词翻译", "请在其他程序中选中文字后再试。")
+                return
+
+            def current():
+                return (not self._stop.is_set() and self.settings.global_enabled
+                        and self.settings.translation_hotkey_enabled and focus_state.query() == target)
+
+            if not current():
+                return
+            if self._pipeline:
+                self._pipeline.cancel_pending()
+            context = editor_context.read(target, before=0, after=0, prefix_chars=0, suffix_chars=0)
+            text = context.selection if context is not None else ""
+            if (context is None and current() and target.focus_class != "ConsoleWindowClass"
+                    and window.process_name not in {"windowsterminal.exe", "conhost.exe"}):
+                if not input_simulator.wait_modifiers_released(heal=False) or not current():
+                    return
+                text = self._grab_without_history(self._copy_for_translation, window.pid, current)
+            if not current():
+                return
+            if not text.strip():
+                self._notify_safe("未取到文字", "请先选中文字，或通过截图识字翻译。")
+                return
+            if self._native_translation is not None:
+                self._native_translation.show(text.strip(), current)
+            else:
+                self.bridge.publish(UiBridge.TRANSLATE_SELECTION, text=text.strip(), current=current)
+        except Exception:
+            self._notify_safe("划词翻译失败", "无法读取选区，可试用截图识字。")
+        finally:
+            self._ai_busy.release()
+
+    def _copy_for_translation(self, pid, current) -> str:
+        backup = history_io.capture()
+        before = clipboard_io.sequence_number()
+        if not current() or input_simulator.modifiers_pressed():
+            return ""
+        input_simulator.copy_selection()
+        deadline = time.monotonic() + 0.55
+        while current() and time.monotonic() < deadline:
+            time.sleep(0.01)
+            if clipboard_io.sequence_number() == before:
+                continue
+            result = clipboard_io.selected_from(pid)
+            if not result:
+                return ""
+            text, sequence = result
+            if backup and self._message_window:
+                history_io.restore(backup, self._message_window.hwnd, self._suppress_clipboard_listener,
+                                   expected_sequence=sequence)
+            return text
+        return ""
 
     # ---------------------------------------------------------------- AI（选中文本）
 
@@ -842,7 +1016,7 @@ class App:
             if context is None:
                 process_name = foreground.query(hwnd).process_name
                 is_st_editor = process_name in {"codesys.exe", "invtmatic studio.exe"}
-                grabbed = grabber.grab(can_copy=target_still_current)
+                grabbed = self._grab_without_history(grabber.grab, can_copy=target_still_current)
                 if grabbed.modifiers_stuck:
                     self._notify_safe("按键还没松开", f"按完 {self.settings.ai_hotkey} 把键都松开，再试一次。")
                     return
@@ -862,13 +1036,15 @@ class App:
                         "can_copy": target_still_current,
                         "collapse_to_anchor": is_st_editor,
                     }
-                    prefix = grabber.grab_context(lines, below=False, **capture_options)
+                    prefix = self._grab_without_history(grabber.grab_context, lines,
+                                                        below=False, **capture_options)
                     if not target_still_current() or self._context_grab_failed(prefix):
                         return
                     suffix = ""
                     if use_fim and self.settings.ai_suffix_lines:
-                        below = grabber.grab_context(self.settings.ai_suffix_lines, below=True,
-                                                     **capture_options)
+                        below = self._grab_without_history(grabber.grab_context,
+                                                           self.settings.ai_suffix_lines,
+                                                           below=True, **capture_options)
                         if not target_still_current() or self._context_grab_failed(below):
                             return
                         suffix = below.text
@@ -983,7 +1159,7 @@ class App:
         if self._pipeline is not None:
             self._pipeline.expire_pending()
 
-    def _on_escape(self) -> None:
+    def _on_escape(self) -> bool:
         """键盘钩子看见 Esc 时调这里：正在生成就掐掉。
 
         只在 ``_ai_busy`` 被占着时才置位 —— 平时按 Esc（关闭对话框、编辑器
@@ -993,6 +1169,7 @@ class App:
         if self._ai_busy.locked():
             self._ai_cancel.set()
             log.info("Esc：已请求取消当前生成")
+        return self._native_translation is not None and self._native_translation.dismiss_from_origin()
 
     def suspend_hotkeys(self) -> None:
         """录制热键期间临时注销全局热键。
@@ -1049,6 +1226,8 @@ class App:
             self.bridge.publish(UiBridge.SETTINGS_CHANGED)
         elif command == CMD_SETTINGS:
             self.show_window()
+        elif command == CMD_SCREENSHOT:
+            self._request_screenshot()
         elif command == CMD_QUIT:
             self.quit()
 
@@ -1058,6 +1237,7 @@ class App:
         enabled = self.is_global_enabled()
         self._tray.set_menu([
             TrayMenuItem(CMD_SHOW, "显示主窗口"),
+            TrayMenuItem(CMD_SCREENSHOT, "截图", enabled=enabled and not self.headless),
             TrayMenuItem(CMD_TOGGLE, "启用功能", checked=enabled),
             TrayMenuItem(CMD_SETTINGS, "设置…", separator_before=True),
             TrayMenuItem(CMD_QUIT, "退出", separator_before=True),
@@ -1065,11 +1245,96 @@ class App:
         state = "已启用" if enabled else "已暂停"
         self._tray.set_tooltip(f"{APP_DISPLAY_NAME} v{__version__}  ·  {state}")
 
+    # ---------------------------------------------------------------- 截图
+
+    def _request_screenshot(self, target: int = 0) -> None:
+        if self.headless or not self.settings.global_enabled:
+            self._notify_safe("截图不可用", "请先恢复码点助手。")
+            return
+        if self._pipeline is not None:
+            self._pipeline.cancel_pending()
+        self.bridge.publish(UiBridge.SCREENSHOT, capture=self._capture_frame,
+                            restore=lambda: foreground.activate(target) if target else None,
+                            from_tray=not target)
+
+    @contextmanager
+    def _capture_frame(self):
+        with screenshot.physical_pixels():
+            yield screenshot.capture_desktop(), screen.work_area()
+
+    def copy_screenshot(self, frame: DesktopFrame, box: Box) -> bool:
+        if self._stop.is_set() or not self.settings.global_enabled:
+            return False
+        generation = self.history.generation
+        clip = history_io.screenshot_clip(frame.dib(box))
+        owner = self._message_window.hwnd if self._message_window else None
+        if history_io.restore(clip, owner, self._suppress_clipboard_listener) is None:
+            return False
+        if self._recording():
+            self.history.add(clip, generation)
+            self.bridge.publish(UiBridge.HISTORY_CHANGED)
+        return True
+
+    def recognize_screenshot(self, image) -> str:
+        return ocr.recognize(image)
+
     # ---------------------------------------------------------------- 剪贴板
+
+    def _grab_without_history(self, grab, *args, **kwargs):
+        """AI 临时复制选区、上下文和恢复备份都不进历史。"""
+        self._grabbing = True
+        before = clipboard_io.sequence_number()
+        try:
+            return grab(*args, **kwargs)
+        finally:
+            after = clipboard_io.sequence_number()
+            if after != before:
+                self._suppress_clipboard_listener(after)
+            self._grabbing = False
+
+    def _recording(self) -> bool:
+        return (self.settings.clipboard_history_enabled and self.settings.global_enabled
+                and not self._grabbing and not self.headless)
+
+    def clear_history(self) -> None:
+        self.history.clear()
+        self.bridge.publish(UiBridge.HISTORY_HIDE)
+
+    def _can_paste(self, target) -> bool:
+        return (bool(target.hwnd) and not target.menu_open and self._recording()
+                and not self._stop.is_set() and focus_state.query() == target)
+
+    def _finish_history(self, target, item: Optional[Clip]) -> None:
+        # 弹窗仍在前台时交还焦点。失焦关闭不走这里。
+        foreground.activate(target.hwnd)
+        if item is not None:
+            threading.Thread(target=self._paste_history, args=(target, item),
+                             name="codepoint-paste", daemon=True).start()
+
+    def _paste_history(self, target, item: Clip) -> None:
+        if not input_simulator.wait_modifiers_released(heal=False):
+            self._notify_safe("未粘贴", "请松开快捷键后重试。")
+            return
+        for _ in range(20):
+            if self._can_paste(target):
+                break
+            time.sleep(0.01)
+        else:
+            self._notify_safe("未粘贴", "原窗口或输入焦点已改变。")
+            return
+        owner = self._message_window.hwnd if self._message_window else None
+        seq = history_io.restore(item, owner, self._suppress_clipboard_listener)
+        if seq is None or clipboard_io.sequence_number() != seq:
+            self._notify_safe("未粘贴", "剪贴板被占用或已变化，请重试。")
+            return
+        if self._can_paste(target) and not input_simulator.modifiers_pressed():
+            input_simulator.send_ctrl_key(input_simulator.VK_V)
+        else:
+            self._notify_safe("已复制到剪贴板", "焦点或按键状态已变化，请手动粘贴。")
 
     def _on_clipboard_changed(self) -> None:
         """在消息线程上被调用 —— 只丢一个信号，重的活交给 worker。"""
-        if self.settings.enable_clipboard_replace:
+        if not self._grabbing and (self.settings.enable_clipboard_replace or self._recording()):
             self._clipboard_ready.set()
 
     def _clipboard_loop(self) -> None:
@@ -1084,11 +1349,18 @@ class App:
                 log.exception("处理剪贴板时异常")
 
     def _process_clipboard(self) -> None:
-        if not self.settings.enable_clipboard_replace:
-            return
+        generation = self.history.generation
         sequence = clipboard_io.sequence_number()
         listener = self._clipboard_listener
         if listener is not None and listener.is_suppressed(sequence):
+            return
+        if self._recording():
+            item = history_io.capture(sequence)
+            if (item and self._recording()
+                    and not (listener and listener.is_suppressed(sequence))):
+                self.history.add(item, generation)
+                self.bridge.publish(UiBridge.HISTORY_CHANGED)
+        if not self.settings.enable_clipboard_replace or self._grabbing:
             return
         text = clipboard_io.get_text()
         if not text or not self._clipboard_filter.should_rewrite(text):
@@ -1123,18 +1395,24 @@ class App:
         if self._notifier is not None:
             self._notifier.set_enabled(self.settings.indicator_enabled)
         self.settings.normalize()
+        if not self.settings.clipboard_history_enabled:
+            self.clear_history()
         if self._hotkeys is not None:
-            self._hotkeys.unregister(HOTKEY_TOGGLE)
-            if self.settings.toggle_hotkey:
-                self._hotkeys.register_text(HOTKEY_TOGGLE, self.settings.toggle_hotkey)
-            # AI 热键可能刚被改过（或者 AI 刚被关掉 → 要注销掉，别留个哑热键占着）
-            self._register_ai_hotkey()
+            self._setup_hotkeys()
+            if self._native_translation is None and self.settings.translation_hotkey_enabled:
+                self._setup_native_translation()
+            elif self._native_translation is not None and not self.settings.translation_hotkey_enabled:
+                self._native_translation.dismiss()
         self._refresh_tray_menu()
 
     def set_global_enabled(self, enabled: bool) -> None:
         self.settings.global_enabled = enabled
         if not enabled:
             self._ai_cancel.set()
+            self.bridge.publish(UiBridge.HISTORY_HIDE)
+            self.bridge.publish(UiBridge.SCREENSHOT_HIDE)
+            if self._native_translation is not None:
+                self._native_translation.dismiss()
         if self._pipeline is not None:
             self._pipeline.set_enabled(enabled)
 
@@ -1179,6 +1457,10 @@ class App:
         except portable.ConfigFileError as exc:
             return False, str(exc)
 
+        if result.settings.baidu_appid and result.settings.baidu_appid == self.settings.baidu_appid:
+            result.settings.baidu_secret_key = self.settings.baidu_secret_key
+        if result.settings.microsoft_region == self.settings.microsoft_region:
+            result.settings.microsoft_key = self.settings.microsoft_key
         self.settings = result.settings
         self.apply_live()
         saved = self.store.save(self.settings)
@@ -1301,17 +1583,17 @@ class App:
     # 投递是纯内存操作，任何线程调用都安全，最多晚 30 毫秒生效。
 
     def hide_to_tray(self) -> None:
-        if self._window is None:
+        if self._window is None and not self._waiting_for_ui:
             return
         self.bridge.publish(UiBridge.HIDE_WINDOW)
 
     def show_window(self) -> None:
-        if self._window is None:
+        if self._window is None and not self._waiting_for_ui:
             return
         self.bridge.publish(UiBridge.SHOW_WINDOW)
 
     def quit(self) -> None:
-        if self._window is None:
+        if self._window is None and not self._waiting_for_ui:
             self.shutdown()            # 无界面（--headless）时直接收尾
             return
         self.bridge.publish(UiBridge.QUIT)

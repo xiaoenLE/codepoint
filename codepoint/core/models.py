@@ -192,6 +192,18 @@ class Settings:
     # —— 总开关 ——
     global_enabled: bool = True
     enable_clipboard_replace: bool = False   # 剪贴板净化默认**关**（宁少动一处是一处）
+    clipboard_history_enabled: bool = True
+    clipboard_history_hotkey: str = "Ctrl+Alt+V"
+    screenshot_hotkey: str = "Ctrl+Alt+S"
+    screenshot_hotkey_enabled: bool = True
+    libretranslate_url: str = "http://127.0.0.1:5000"
+    translation_hotkey: str = "Ctrl+Alt+T"
+    translation_hotkey_enabled: bool = True
+    translation_engine: str = "ai"
+    microsoft_region: str = ""
+    microsoft_key: str = field(default="", repr=False)
+    baidu_appid: str = ""
+    baidu_secret_key: str = field(default="", repr=False)
     enable_auto_startup: bool = True         # 真实状态以注册表为准，启动时会校准（见 app.py）
     start_hidden: bool = True                # 自启后直接收进托盘
 
@@ -338,6 +350,15 @@ class Settings:
         self.ai_model = (self.ai_model or "").strip()
         self.ai_api_key = (self.ai_api_key or "").strip()
         self.ai_hotkey = (self.ai_hotkey or "").strip()
+        self.clipboard_history_hotkey = self.clipboard_history_hotkey.strip() or "Ctrl+Alt+V"
+        self.screenshot_hotkey = self.screenshot_hotkey.strip() or "Ctrl+Alt+S"
+        self.translation_hotkey = self.translation_hotkey.strip() or "Ctrl+Alt+T"
+        self.baidu_appid = (self.baidu_appid or "").strip()
+        self.baidu_secret_key = (self.baidu_secret_key or "").strip()
+        self.microsoft_key = (self.microsoft_key or "").strip()
+        self.microsoft_region = (self.microsoft_region or "").strip().lower()
+        if self.translation_engine not in ("ai", "free", "libre", "baidu", "microsoft", "compare"):
+            self.translation_engine = "ai"
 
         # 预览窗外观：颜色必须是 #RRGGBB（tkinter 认这个格式，也认颜色名，
         # 但颜色名太杂、存进 json 不好看），写错了就直接回默认值而不是崩在界面上。
@@ -414,6 +435,18 @@ class Settings:
             "schema": self.schema,
             "global_enabled": self.global_enabled,
             "enable_clipboard_replace": self.enable_clipboard_replace,
+            "clipboard_history_enabled": self.clipboard_history_enabled,
+            "clipboard_history_hotkey": self.clipboard_history_hotkey,
+            "screenshot_hotkey": self.screenshot_hotkey,
+            "screenshot_hotkey_enabled": self.screenshot_hotkey_enabled,
+            "libretranslate_url": self.libretranslate_url,
+            "translation_hotkey": self.translation_hotkey,
+            "translation_hotkey_enabled": self.translation_hotkey_enabled,
+            "translation_engine": self.translation_engine,
+            "microsoft_region": self.microsoft_region,
+            "microsoft_key": self.microsoft_key,
+            "baidu_appid": self.baidu_appid,
+            "baidu_secret_key": self.baidu_secret_key,
             "enable_auto_startup": self.enable_auto_startup,
             "start_hidden": self.start_hidden,
             "punctuation_rules": [r.to_dict() for r in self.punctuation_rules],
@@ -464,6 +497,18 @@ class Settings:
             s.schema = SCHEMA_VERSION
         s.global_enabled = bool(_get(d, "global_enabled", s.global_enabled))
         s.enable_clipboard_replace = bool(_get(d, "enable_clipboard_replace", s.enable_clipboard_replace))
+        s.clipboard_history_enabled = bool(_get(d, "clipboard_history_enabled", s.clipboard_history_enabled))
+        s.clipboard_history_hotkey = str(_get(d, "clipboard_history_hotkey", s.clipboard_history_hotkey))
+        s.screenshot_hotkey = str(_get(d, "screenshot_hotkey", s.screenshot_hotkey))
+        s.screenshot_hotkey_enabled = bool(_get(d, "screenshot_hotkey_enabled", s.screenshot_hotkey_enabled))
+        s.libretranslate_url = str(_get(d, "libretranslate_url", s.libretranslate_url)).strip()
+        s.translation_hotkey = str(_get(d, "translation_hotkey", s.translation_hotkey))
+        s.translation_hotkey_enabled = bool(_get(d, "translation_hotkey_enabled", s.translation_hotkey_enabled))
+        s.translation_engine = str(_get(d, "translation_engine", s.translation_engine))
+        s.microsoft_region = str(_get(d, "microsoft_region", "") or "")
+        s.microsoft_key = str(_get(d, "microsoft_key", "") or "")
+        s.baidu_appid = str(_get(d, "baidu_appid", "") or "")
+        s.baidu_secret_key = str(_get(d, "baidu_secret_key", "") or "")
         s.enable_auto_startup = bool(_get(d, "enable_auto_startup", s.enable_auto_startup))
         s.start_hidden = bool(_get(d, "start_hidden", s.start_hidden))
         s.require_ime = bool(_get(d, "require_ime", s.require_ime))

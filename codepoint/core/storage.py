@@ -17,6 +17,9 @@ from .config import (
 from .models import Settings
 
 
+_SECRETS = {"baidu_secret_key": "baidu_secret_dpapi", "microsoft_key": "microsoft_key_dpapi"}
+
+
 class SettingsStore:
     """settings.json 的读写门面。
 
@@ -26,8 +29,9 @@ class SettingsStore:
     - **永不抛异常**：读失败→返回默认值并记录原因；写失败→返回 False。
     """
 
-    def __init__(self, paths: ConfigPaths) -> None:
+    def __init__(self, paths: ConfigPaths, *, secret_codec=None) -> None:
         self._paths = paths
+        self._secret_codec = secret_codec
 
     @property
     def path(self) -> Path:
@@ -54,12 +58,20 @@ class SettingsStore:
             return build_default_settings(), msg
         if not isinstance(raw, dict):
             return build_default_settings(), "配置文件格式不是对象，已用默认设置启动"
+        warning = None
+        for key, protected in _SECRETS.items():
+            if raw.get(protected):
+                try:
+                    raw[key] = self._secret_codec.decode(raw[protected])
+                except (ValueError, OSError, AttributeError, TypeError):
+                    raw[key] = ""
+                    warning = "无法读取翻译密钥，请在「截图与翻译」中重新填写。"
         merged = merge_with_defaults(raw)
         if removed_retired_modes(raw):
             # 清掉了已废弃的规则（例如 v1.3.1 删掉的 //ai）—— 顺手写回磁盘，
             # 否则用户每次打开 settings.json 都还能看见它，以为没删干净。
             self.save(merged)
-        return merged, None
+        return merged, warning
 
     # ---------------------------------------------------------- 写
 
@@ -69,6 +81,10 @@ class SettingsStore:
         try:
             self._paths.ensure()
             payload: Dict[str, Any] = settings.to_dict()
+            for key, protected in _SECRETS.items():
+                value = payload.pop(key, "")
+                if value:
+                    payload[protected] = self._secret_codec.encode(value)
             text = json.dumps(payload, ensure_ascii=False, indent=2)
 
             fd, tmp_name = tempfile.mkstemp(

@@ -1,0 +1,246 @@
+{
+  "schema": 5,
+  "global_enabled": true,
+  "enable_clipboard_replace": false,
+  "clipboard_history_enabled": true,
+  "clipboard_history_hotkey": "Ctrl+Alt+V",
+  "screenshot_hotkey": "Ctrl+Alt+S",
+  "screenshot_hotkey_enabled": true,
+  "ocr_engine": "windows",
+  "ocr_space_api_key": "",
+  "translation_hotkey": "Ctrl+Alt+T",
+  "translation_hotkey_enabled": true,
+  "translation_engines": ["ai"],
+  "baidu_appid": "",
+  "baidu_secret_key": "",
+  "enable_auto_startup": true,
+  "start_hidden": true,
+  "punctuation_rules": [
+    {
+      "fullwidth": "，",
+      "halfwidth": ",",
+      "enabled": true
+    },
+    {
+      "fullwidth": "．",
+      "halfwidth": ".",
+      "enabled": true
+    },
+    {
+      "fullwidth": "；",
+      "halfwidth": ";",
+      "enabled": true
+    },
+    {
+      "fullwidth": "＇",
+      "halfwidth": "'",
+      "enabled": false
+    },
+    {
+      "fullwidth": "［",
+      "halfwidth": "[",
+      "enabled": true
+    },
+    {
+      "fullwidth": "］",
+      "halfwidth": "]",
+      "enabled": true
+    },
+    {
+      "fullwidth": "／",
+      "halfwidth": "/",
+      "enabled": true
+    },
+    {
+      "fullwidth": "＼",
+      "halfwidth": "\\",
+      "enabled": false
+    },
+    {
+      "fullwidth": "：",
+      "halfwidth": ":",
+      "enabled": true
+    },
+    {
+      "fullwidth": "！",
+      "halfwidth": "!",
+      "enabled": false
+    },
+    {
+      "fullwidth": "？",
+      "halfwidth": "?",
+      "enabled": false
+    },
+    {
+      "fullwidth": "（",
+      "halfwidth": "(",
+      "enabled": true
+    },
+    {
+      "fullwidth": "）",
+      "halfwidth": ")",
+      "enabled": true
+    },
+    {
+      "fullwidth": "｛",
+      "halfwidth": "{",
+      "enabled": true
+    },
+    {
+      "fullwidth": "｝",
+      "halfwidth": "}",
+      "enabled": true
+    },
+    {
+      "fullwidth": "＜",
+      "halfwidth": "<",
+      "enabled": false
+    },
+    {
+      "fullwidth": "＞",
+      "halfwidth": ">",
+      "enabled": false
+    },
+    {
+      "fullwidth": "－",
+      "halfwidth": "-",
+      "enabled": true
+    },
+    {
+      "fullwidth": "＿",
+      "halfwidth": "_",
+      "enabled": true
+    },
+    {
+      "fullwidth": "＝",
+      "halfwidth": "=",
+      "enabled": true
+    },
+    {
+      "fullwidth": "＋",
+      "halfwidth": "+",
+      "enabled": true
+    },
+    {
+      "fullwidth": "＂",
+      "halfwidth": "\"",
+      "enabled": true
+    },
+    {
+      "fullwidth": "｜",
+      "halfwidth": "|",
+      "enabled": false
+    },
+    {
+      "fullwidth": "｀",
+      "halfwidth": "`",
+      "enabled": false
+    }
+  ],
+  "require_ime": false,
+  "smart_guard_compose": true,
+  "quick_actions": [
+    {
+      "trigger": ":",
+      "detect_mode": "char",
+      "content": ":=",
+      "enabled": false
+    },
+    {
+      "trigger": "if",
+      "detect_mode": "word",
+      "content": "IF 1 THEN\n    ;\nEND_IF",
+      "enabled": true
+    },
+    {
+      "trigger": "ifelse",
+      "detect_mode": "word",
+      "content": "IF 1 THEN\n    ;\nELSE\n    ;\nEND_IF",
+      "enabled": true
+    },
+    {
+      "trigger": "for",
+      "detect_mode": "word",
+      "content": "FOR i := 0 TO 1  DO\n    ;\nEND_FOR",
+      "enabled": true
+    },
+    {
+      "trigger": "while",
+      "detect_mode": "word",
+      "content": "WHILE 1 DO\n    \nEND_WHILE",
+      "enabled": true
+    },
+    {
+      "trigger": "case",
+      "detect_mode": "word",
+      "content": "CASE step OF\n    0: \n\t;\n    1: \n\t;\nEND_CASE",
+      "enabled": true
+    },
+    {
+      "trigger": "///",
+      "detect_mode": "word",
+      "content": "//==================================================\n//内容: \n//作者: ${author}\n//创建时间: ${datetime}\n//==================================================",
+      "enabled": true
+    },
+    {
+      "trigger": "fb",
+      "detect_mode": "word",
+      "content": "FUNCTION_BLOCK FB_\nVAR_INPUT\nEND_VAR\nVAR_OUTPUT\nEND_VAR\nVAR\nEND_VAR\n\n\n",
+      "enabled": true
+    },
+    {
+      "trigger": "fc",
+      "detect_mode": "word",
+      "content": "FUNCTION FC_ : \nVAR_INPUT\nEND_VAR\nVAR\nEND_VAR\n\n\n",
+      "enabled": true
+    }
+  ],
+  "quick_action_enabled": true,
+  "indicator_enabled": true,
+  "ai_enabled": true,
+  "ai_provider": "mock",
+  "ai_base_url": "http://127.0.0.1:8080/v1",
+  "ai_model": "qwen2.5-coder-1.5b",
+  "ai_api_key": "",
+  "ai_timeout": 60.0,
+  "ai_temperature": 0.2,
+  "ai_max_tokens": 400,
+  "ai_disable_thinking": true,
+  "ai_hotkey": "Ctrl+Alt+G",
+  "ai_card_enabled": true,
+  "ai_card_bg": "#F8FAFF",
+  "ai_card_fg": "#23354D",
+  "ai_card_alpha": 0.94,
+  "ai_card_font_size": 11,
+  "ai_card_max_lines": 14,
+  "ai_card_width": 460,
+  "ai_card_timeout": 15.0,
+  "ai_context_lines": 6,
+  "ai_fim_enabled": true,
+  "ai_fim_strategy": "auto",
+  "ai_fim_tokens": "auto",
+  "ai_suffix_lines": 3,
+  "ai_prefix_max_chars": 1200,
+  "ai_suffix_max_chars": 600,
+  "ai_insert_mode": "paste",
+  "ai_scope_limited": true,
+  "app_items": [
+    {
+      "process_name": "notepad.exe",
+      "window_title": "",
+      "path": "",
+      "display_name": "记事本",
+      "enabled": true
+    },
+    {
+      "process_name": "code.exe",
+      "window_title": "",
+      "path": "C:\\Users\\xiaoen\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+      "display_name": "manifest.json",
+      "enabled": true
+    }
+  ],
+  "match_mode": "whitelist",
+  "toggle_hotkey": "Ctrl+Alt+A",
+  "minimize_to_tray": true
+}
