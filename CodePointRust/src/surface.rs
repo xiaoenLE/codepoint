@@ -102,6 +102,8 @@ unsafe fn caption(hwnd: HWND, lp: LPARAM, close_width: i32) -> LRESULT {
 struct History {
     hwnd: HWND,
     search: HWND,
+    normalize: HWND,
+    converted: Option<Entry>,
     preview: HWND,
     list: HWND,
     fonts: Fonts,
@@ -112,53 +114,113 @@ struct History {
     category: usize,
 }
 thread_local! { static HISTORY:RefCell<Option<History>>=const{RefCell::new(None)}; }
+fn history_rows(
+    entries: &[Entry],
+    category: usize,
+    query: &str,
+    previous: Option<&Entry>,
+) -> (Vec<usize>, Option<usize>) {
+    let mut filtered = Vec::new();
+    let mut retained = None;
+    for (index, entry) in entries.iter().enumerate() {
+        if category != 0 && entry.label() != ["全部", "文本", "图片", "文件"][category] {
+            continue;
+        }
+        if !query.is_empty()
+            && !entry.label().contains(query)
+            && !entry.preview().to_lowercase().contains(query)
+        {
+            continue;
+        }
+        if previous == Some(entry) {
+            retained = Some(filtered.len());
+        }
+        filtered.push(index);
+    }
+    (filtered, retained)
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn live_updates_keep_query_category_and_selected_entry() {
+        let selected = Entry::text("old CODE");
+        let mut entries = vec![selected.clone()];
+        let rows = |entries: &[Entry]| history_rows(entries, 1, "code", Some(&selected));
+        crate::clipboard::push(&mut entries, Entry::text("code two"));
+        crate::clipboard::push(&mut entries, Entry::text("unrelated"));
+        assert_eq!(rows(&entries), (vec![1, 2], Some(1)));
+        crate::clipboard::push(&mut entries, selected.clone());
+        assert_eq!(rows(&entries), (vec![0, 2], Some(0)));
+        assert_eq!(
+            history_rows(&entries, 2, "", Some(&selected)),
+            (vec![], None)
+        );
+        entries.remove(0);
+        assert_eq!(rows(&entries), (vec![1], None));
+    }
+}
+
 impl History {
     unsafe fn selected(&self) -> Option<&Entry> {
         self.filtered
             .get(SendMessageW(self.list, LB_GETCURSEL, 0, 0) as usize)
             .and_then(|i| self.all.get(*i))
     }
-    unsafe fn refresh(&mut self) {
+    unsafe fn output(&self) -> Option<&Entry> {
+        self.converted.as_ref().or_else(|| self.selected())
+    }
+    unsafe fn refresh(&mut self, previous: Option<&Entry>) {
         let query = text(self.search).trim().to_lowercase();
-        self.filtered = self
-            .all
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                let matches_kind = self.category == 0
-                    || e.label() == ["全部", "文本", "图片", "文件"][self.category];
-                matches_kind
-                    && (query.is_empty()
-                        || e.preview().to_lowercase().contains(&query)
-                        || e.label().contains(&query))
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let (filtered, retained) = history_rows(&self.all, self.category, &query, previous);
+        self.filtered = filtered;
+        let showing_latest = SendMessageW(self.list, LB_GETTOPINDEX, 0, 0) == 0;
         SendMessageW(self.list, LB_RESETCONTENT, 0, 0);
         for index in &self.filtered {
             let entry = &self.all[*index];
-            let sample = entry
-                .preview()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(48)
-                .collect::<String>();
+            let sample = entry.sample();
             let line = format!("  {}  ·  {}", entry.label(), sample);
             SendMessageW(self.list, LB_ADDSTRING, 0, wide(&line).as_ptr() as isize);
         }
         if !self.filtered.is_empty() {
-            SendMessageW(self.list, LB_SETCURSEL, 0, 0);
+            SendMessageW(self.list, LB_SETCURSEL, retained.unwrap_or(0), 0);
+            if showing_latest {
+                SendMessageW(self.list, LB_SETTOPINDEX, 0, 0);
+            }
         }
-        self.select();
+        if retained.is_none() {
+            self.select();
+        } else {
+            // Keep the preview's selection/scroll position and any converted text.
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+        InvalidateRect(self.list, null(), 0);
     }
     unsafe fn select(&mut self) {
         let item = self.selected().cloned();
+        let text_selected = item.as_ref().is_some_and(Entry::is_text);
+        ShowWindow(
+            self.normalize,
+            if text_selected { SW_SHOWNA } else { SW_HIDE },
+        );
+        self.converted = None;
         if let Some(item) = item {
             self.image = Picture::from_entry(&item);
             if self.image.is_none() {
-                set(self.preview, &item.preview());
+                let mut preview = item.preview();
+                if text_selected && SendMessageW(self.normalize, BM_GETCHECK, 0, 0) == 1 {
+                    if let Some(value) =
+                        crate::with_settings(|s| crate::input::normalize(s, &preview))
+                    {
+                        if value != preview {
+                            self.converted = Some(Entry::text(&value));
+                            preview = value;
+                        }
+                    }
+                }
+                set(self.preview, &preview);
             }
         } else {
             self.image = None;
@@ -175,6 +237,19 @@ impl History {
         InvalidateRect(self.hwnd, null(), 0);
     }
 }
+pub unsafe fn sync_history() {
+    HISTORY.with_borrow_mut(|state| {
+        if let Some(history) = state {
+            let selected = history.selected().cloned();
+            let Some(entries) = crate::with_app(|app| app.history.clone()) else {
+                return;
+            };
+            history.all = entries;
+            history.refresh(selected.as_ref());
+        }
+    });
+}
+
 pub unsafe fn show_history(entries: Vec<Entry>, origin: Focus) {
     hide_history();
     let hwnd = popup(
@@ -206,12 +281,24 @@ pub unsafe fn show_history(entries: Vec<Entry>, origin: Focus) {
     place(list, rect(s(26), s(157), s(276), s(271)));
     let preview = edit(hwnd, 92, rect(s(345), s(128), s(405), s(295)), &f, true);
     SendMessageW(preview, 0xcf, 1, 0);
-    for control in [search, list, preview] {
+    let normalize = child(
+        hwnd,
+        w!("BUTTON"),
+        93,
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        "转半角",
+    );
+    SendMessageW(normalize, WM_SETFONT, f.body as usize, 0);
+    skin(normalize, ButtonSkin::Checkbox);
+    place(normalize, rect(s(656), s(76), s(96), s(32)));
+    for control in [search, list, preview, normalize] {
         SetWindowSubclass(control, Some(history_keys), 1, hwnd as usize);
     }
     HISTORY.replace(Some(History {
         hwnd,
         search,
+        normalize,
+        converted: None,
         preview,
         list,
         fonts: f,
@@ -223,7 +310,7 @@ pub unsafe fn show_history(entries: Vec<Entry>, origin: Focus) {
     }));
     HISTORY.with_borrow_mut(|h| {
         if let Some(h) = h {
-            h.refresh();
+            h.refresh(None);
         }
     });
     foreground(hwnd);
@@ -241,6 +328,18 @@ unsafe extern "system" fn history_keys(
         let parent = crate::win::hwnd(parent);
         if wp == VK_ESCAPE as usize {
             PostMessageW(parent, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        if wp == VK_F2 as usize {
+            let can_convert = HISTORY.with_borrow(|state| {
+                state
+                    .as_ref()
+                    .and_then(|h| h.selected())
+                    .is_some_and(Entry::is_text)
+            });
+            if can_convert && lp & (1 << 30) == 0 {
+                SendMessageW(GetDlgItem(parent, 93), BM_CLICK, 0, 0);
+            }
             return 0;
         }
         if wp == VK_RETURN as usize {
@@ -276,7 +375,7 @@ pub unsafe fn hide_history() {
 unsafe fn select_history() {
     let item = HISTORY.with_borrow(|h| {
         h.as_ref()
-            .and_then(|h| h.selected().map(|e| (e.clone(), h.origin)))
+            .and_then(|h| h.output().map(|e| (e.clone(), h.origin)))
     });
     if let Some((entry, origin)) = item {
         hide_history();
@@ -289,12 +388,7 @@ unsafe fn remove_history() {
         return;
     };
     crate::remove_history_entry(&entry);
-    HISTORY.with_borrow_mut(|s| {
-        if let Some(h) = s {
-            h.all.retain(|item| item != &entry);
-            h.refresh();
-        }
-    });
+    sync_history();
 }
 unsafe fn draw_history_item(draw: &windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT) {
     if draw.CtlID != 91 {
@@ -408,12 +502,12 @@ unsafe extern "system" fn history_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     let _ = HISTORY.try_with(|h| {
                         if let Ok(mut h) = h.try_borrow_mut() {
                             if let Some(h) = h.as_mut() {
-                                h.refresh();
+                                h.refresh(None);
                             }
                         }
                     });
                 }
-                (91, 1) => HISTORY.with_borrow_mut(|h| {
+                (91, 1) | (93, 0) => HISTORY.with_borrow_mut(|h| {
                     if let Some(h) = h {
                         h.select();
                     }
@@ -434,7 +528,7 @@ unsafe extern "system" fn history_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 HISTORY.with_borrow_mut(|s| {
                     if let Some(h) = s {
                         h.category = ((x - 28) / 65) as usize;
-                        h.refresh();
+                        h.refresh(None);
                     }
                 });
             }
@@ -513,7 +607,20 @@ unsafe extern "system" fn history_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     label(
                         dc,
                         rect(d(21), d(445), d(430), d(39)),
-                        &format!("{} 条记录   ·   双击或按 Enter 粘贴", h.filtered.len()),
+                        &format!(
+                            "{} 条记录   ·   双击或按 Enter {}{}",
+                            h.filtered.len(),
+                            if h.origin.window == 0 {
+                                "复制"
+                            } else {
+                                "粘贴"
+                            },
+                            if h.selected().is_some_and(Entry::is_text) {
+                                "   ·   F2 转半角"
+                            } else {
+                                ""
+                            }
+                        ),
                         h.fonts.small,
                         MUTED,
                         DT_VCENTER | DT_SINGLELINE,
@@ -523,7 +630,11 @@ unsafe extern "system" fn history_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     label(
                         dc,
                         button,
-                        "粘贴",
+                        if h.origin.window == 0 {
+                            "复制"
+                        } else {
+                            "粘贴"
+                        },
                         h.fonts.body,
                         WHITE,
                         DT_VCENTER | DT_CENTER | DT_SINGLELINE,

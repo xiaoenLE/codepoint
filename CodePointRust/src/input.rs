@@ -263,37 +263,41 @@ fn app_matches(item: &serde_json::Value, name: &str, path: &str, title: &str) ->
     (process.is_empty() || process == name) && (caption.is_empty() || title.contains(&caption))
 }
 pub fn normalize(settings: &Settings, text: &str) -> String {
-    let rules = settings.values["punctuation_rules"].as_array();
-    text.chars()
-        .map(|c| {
-            let mut encoded = [0u8; 4];
-            let needle: &str = c.encode_utf8(&mut encoded);
-            if let Some(rule) = rules.and_then(|rules| {
-                rules
-                    .iter()
-                    .find(|r| r["fullwidth"].as_str() == Some(needle))
-            }) {
-                if rule["enabled"].as_bool().unwrap_or(true) {
-                    return rule["halfwidth"].as_str().unwrap_or(needle).to_owned();
-                }
-                return needle.to_owned();
+    let mut rules = std::collections::HashMap::new();
+    if let Some(items) = settings.values["punctuation_rules"].as_array() {
+        for rule in items {
+            let Some(source) = rule["fullwidth"].as_str() else {
+                continue;
+            };
+            let mut chars = source.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                // An explicit disabled rule also overrides built-in conversions.
+                let replacement = rule["halfwidth"]
+                    .as_str()
+                    .filter(|_| rule["enabled"].as_bool().unwrap_or(true));
+                rules.entry(ch).or_insert(replacement);
             }
-            if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
-                return char::from_u32(c as u32 - 0xfee0).unwrap().to_string();
-            }
-            match c {
-                '。' => ".",
-                '、' => ",",
-                '《' => "<",
-                '》' => ">",
-                '“' | '”' => "\"",
-                '‘' | '’' => "'",
-                '—' => "-",
-                _ => needle,
-            }
-            .to_owned()
-        })
-        .collect()
+        }
+    }
+    let mut output = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match rules.get(&ch) {
+            Some(Some(value)) => output.push_str(value),
+            Some(None) => output.push(ch),
+            None => output.push(match ch {
+                '！'..='～' => char::from_u32(ch as u32 - 0xfee0).unwrap(),
+                '。' => '.',
+                '、' => ',',
+                '《' => '<',
+                '》' => '>',
+                '“' | '”' => '"',
+                '‘' | '’' => '\'',
+                '—' => '-',
+                _ => ch,
+            }),
+        }
+    }
+    output
 }
 const KEY_NAMES: &[(u16, &str)] = &[
     (VK_BACK, "Backspace"),
@@ -424,6 +428,18 @@ struct Typing {
 }
 thread_local! { static TYPING: RefCell<Typing> = RefCell::new(Typing::default()); }
 impl Typing {
+    fn push(&mut self, ch: char) {
+        // Keep the preceding word boundary and triggers spanning a buffer rollover.
+        if self.buffer.len() >= 384 {
+            let mut start = self.buffer.len() - 192;
+            while !self.buffer.is_char_boundary(start) {
+                start -= 1;
+            }
+            self.buffer.drain(..start);
+        }
+        self.buffer.push(ch);
+    }
+
     fn clear_match(&mut self) {
         if self.pending.take().is_some() {
             crate::quick_hint();
@@ -635,10 +651,7 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             let effective = replacement
                 .and_then(|value| value.chars().next())
                 .unwrap_or(ch);
-            if typing.buffer.len() >= 192 {
-                typing.buffer.clear();
-            }
-            typing.buffer.push(effective);
+            typing.push(effective);
             if settings.on("quick_action_enabled") {
                 if let Some(rules) = settings.values["quick_actions"].as_array() {
                     let mut best: Option<(&str, &str, bool)> = None;
@@ -1034,6 +1047,36 @@ pub fn autostart(enabled: bool) -> bool {
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+    #[test]
+    fn trigger_survives_buffer_rollover_without_creating_word_boundaries() {
+        for prefix in 0..800 {
+            let mut typing = Typing::default();
+            for ch in "中".repeat(prefix).chars().chain("///".chars()) {
+                typing.push(ch);
+            }
+            assert!(matches_trigger(&typing.buffer, "///"));
+            typing.buffer = "x".repeat(prefix + 1);
+            typing.push('i');
+            typing.push('f');
+            assert!(!matches_trigger(&typing.buffer, "if"));
+        }
+    }
+
+    #[test]
+    fn normalization_preserves_disabled_rules_and_multiline_code() {
+        let settings = Settings {
+            values: serde_json::json!({"punctuation_rules": [
+                {"fullwidth":"，","halfwidth":"·"},
+                {"fullwidth":"！","halfwidth":"!","enabled":false}
+            ]}),
+            path: Default::default(),
+        };
+        assert_eq!(
+            normalize(&settings, "Ａ，Ｂ！\r\n\t中文🙂（１２）；"),
+            "A·B！\r\n\t中文🙂(12);"
+        );
+    }
+
     #[test]
     fn matches_legacy_shortcuts_and_template_aliases() {
         assert!(matches_trigger("  For", "for"));

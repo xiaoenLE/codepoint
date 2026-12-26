@@ -1,6 +1,6 @@
 # 码点助手（CodePoint）2.0
 
-Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.19**，源码位于 [`CodePointRust`](CodePointRust)（独立 Rust 项目；`rust-app` 为拆分前的历史源码）。
+Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.20**，源码位于 [`CodePointRust`](CodePointRust)（独立 Rust 项目；`rust-app` 为拆分前的历史源码）。
 2.0 是纯 Rust 实现，运行时只依赖 Win32、WinHTTP 和 Windows OCR，**不需要 Python**。
 1.x（Python + tkinter）已归档，见 [README-1x.md](README-1x.md)。
 
@@ -18,9 +18,9 @@ Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.19**，源码位于 
 | **标点自动转半角** | 中文标点 `，。；？！：""''（）【】《》` → `,.?!:;""''()[]<>`，只在适用程序中生效 |
 | **快捷输入 / Tab 补全** | 配一条「检测字符串 → 补全内容」，比如敲 `if` 按 <kbd>Tab</kbd> 补出 `IF … THEN … END_IF;` 骨架 |
 | **剪贴板净化** | 从别处复制来的中文标点，粘贴时换成半角（默认关，可在常规设置里打开） |
-| **剪贴板历史** | 按热键打开列表，查看各程序复制的文本、图片和文件，搜索后双击或回车粘贴；直接粘贴会恢复粘贴前的剪贴板 |
+| **剪贴板历史** | 默认按 <kbd>Ctrl+Alt+V</kbd> 打开，窗口常开时自动更新。选中文本后按 <kbd>F2</kbd> 切换「转半角」预览，双击或回车粘贴，随后恢复原剪贴板。从设置页打开时回车复制 |
 | **截图与标注** | 拖动框选、双击截全屏；双层工具栏、颜色与线宽、文字字号、移动工具、<kbd>Ctrl+Z</kbd> 撤销、多张钉图同时置顶 |
-| **截图识字** | Windows OCR（默认，系统语言包）、RapidOCR（离线原生引擎）、OCR.Space（云端），在「截图与翻译」中切换；识字后自动翻译并逐行贴到截图，再点同一按钮撤销贴图 |
+| **截图识字** | 框选后点「识字翻译」逐行贴图，再点一次撤销。点「文本翻译」或按 <kbd>Ctrl+T</kbd> 打开文本窗口，复用当前选区的识字原文，支持编辑、复制和贴回截图 |
 | **划词翻译** | 选中文字后按热键显示原文和译文，可勾选多个引擎并行请求、独立标签页查看 |
 | **AI 补全（可选）** | 选中了就改写，没选中就预测；与快捷补全共用光标旁浮窗，Tab 插入 / Esc 放弃，支持流式返回 |
 | **托盘 + 全局热键** | 一键暂停 / 恢复；关窗口只收进托盘；热键被占用时会在常规设置里显示，释放后自动重试 |
@@ -62,11 +62,11 @@ Windows 10 / 11 x64 原生桌面应用，当前版本 **2.0.19**，源码位于 
 ### 2.4 命令行参数
 
 ```powershell
-.\CodePoint-2.0.19-Portable-x64.exe --minimized          # 启动后直接收进托盘
-.\CodePoint-2.0.19-Portable-x64.exe --autostart          # 开机自启（按配置决定是否隐藏）
-.\CodePoint-2.0.19-Portable-x64.exe --config D:\cfg      # 指定配置目录
-.\CodePoint-2.0.19-Portable-x64.exe --selftest           # 不挂钩子、不开界面，自检退出码 0 为通过
-.\CodePoint-2.0.19-Portable-x64.exe --preview            # 仅预览界面（不注册钩子/热键）
+.\CodePoint-2.0.20-Portable-x64.exe --minimized          # 启动后直接收进托盘
+.\CodePoint-2.0.20-Portable-x64.exe --autostart          # 开机自启（按配置决定是否隐藏）
+.\CodePoint-2.0.20-Portable-x64.exe --config D:\cfg      # 指定配置目录
+.\CodePoint-2.0.20-Portable-x64.exe --selftest           # 不挂钩子、不开界面，自检退出码 0 为通过
+.\CodePoint-2.0.20-Portable-x64.exe --preview            # 仅预览界面（不注册钩子/热键）
 ```
 
 ---
@@ -142,7 +142,7 @@ cargo test --release --locked --manifest-path CodePointRust/Cargo.toml
 ```
 codepoint/
 ├── CodePointRust/              ★ 2.0 全 Rust 版（主线，独立项目）
-│   ├── Cargo.toml / Cargo.lock Rust 依赖与版本（当前 2.0.19）
+│   ├── Cargo.toml / Cargo.lock Rust 依赖与版本（当前 2.0.20）
 │   ├── build.rs                Windows 资源（图标 / 版本信息）
 │   ├── README.md               2.0 构建与使用、各版本变更记录
 │   ├── defaults.json           默认配置

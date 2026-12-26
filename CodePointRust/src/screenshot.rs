@@ -469,6 +469,12 @@ struct Mark {
     overlay: bool,
 }
 impl Mark {
+    fn invalidate_ocr(&self) {
+        if !self.overlay {
+            crate::cancel_ocr();
+        }
+    }
+
     fn bounds(&self) -> RECT {
         if self.tool == Tool::Text {
             let (x, y) = self.points[0];
@@ -600,7 +606,9 @@ pub const COLORS: [u32; 6] = [
     WHITE,
     NAVY,
 ];
-const TOOLBAR_W: i32 = 542;
+const TEXT_TRANSLATION: i32 = 8;
+const TEXT_BUTTON_EXTRA: i32 = 36;
+const TOOLBAR_W: i32 = 542 + 31 + TEXT_BUTTON_EXTRA;
 const TOOLBAR_H: i32 = 44;
 const PALETTE_W: i32 = 304;
 const PALETTE_H: i32 = 36;
@@ -614,10 +622,11 @@ const WM_MOUSELEAVE: u32 = 0x02a3;
 const WIDTHS: [i32; 3] = [2, 4, 7];
 const SWATCHES: [usize; 6] = [0, 3, 2, 1, 5, 4];
 const COLOR_NAMES: [&str; 6] = ["红色", "蓝色", "绿色", "橙色", "白色", "深蓝"];
-const COMMANDS: [(i32, &str, &str); 8] = [
+const COMMANDS: [(i32, &str, &str); 9] = [
     (6, "重选", "\u{e72c}"),
     (7, "全屏  Ctrl+A", "\u{e740}"),
     (2, "识字翻译", "\u{e8c1}"),
+    (TEXT_TRANSLATION, "文本翻译  Ctrl+T", "文本翻译"),
     (1, "钉图  Ctrl+P", "\u{e718}"),
     (0, "撤销  Ctrl+Z", "\u{e7a7}"),
     (3, "保存 PNG  Ctrl+S", "\u{e74e}"),
@@ -877,7 +886,27 @@ impl Snip {
             Action::Style => (self.toolbar(), TOOLBAR_W, 251, 6, 30, 32),
             Action::Run(id) => {
                 let i = COMMANDS.iter().position(|a| a.0 == id).unwrap_or(0) as i32;
-                (self.toolbar(), TOOLBAR_W, 289 + i * 31, 6, 29, 32)
+                let offset = if COMMANDS[..i as usize]
+                    .iter()
+                    .any(|cmd| cmd.0 == TEXT_TRANSLATION)
+                {
+                    TEXT_BUTTON_EXTRA
+                } else {
+                    0
+                };
+                let width = if id == TEXT_TRANSLATION {
+                    29 + TEXT_BUTTON_EXTRA
+                } else {
+                    29
+                };
+                (
+                    self.toolbar(),
+                    TOOLBAR_W,
+                    289 + i * 31 + offset,
+                    6,
+                    width,
+                    32,
+                )
             }
             Action::Grip => (self.toolbar(), TOOLBAR_W, 4, 6, 20, 32),
         };
@@ -949,8 +978,16 @@ impl Snip {
                 dc,
                 r,
                 icon,
-                self.icons,
-                if id == 4 { BLUE } else { INK },
+                if id == TEXT_TRANSLATION {
+                    self.font
+                } else {
+                    self.icons
+                },
+                if matches!(id, 4 | TEXT_TRANSLATION) {
+                    BLUE
+                } else {
+                    INK
+                },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         }
@@ -982,11 +1019,19 @@ impl Snip {
             let title = match action {
                 Action::Tool(i) => TOOLS[i].1,
                 Action::Run(2) if self.marks.iter().any(|m| m.overlay) => "撤销贴图",
-                Action::Run(2)
-                    if crate::with_settings(|s| s.text("ocr_engine") == "ocr_space")
-                        .unwrap_or(false) =>
+                Action::Run(id @ (2 | TEXT_TRANSLATION))
+                    if crate::with_app(|a| {
+                        a.settings.text("ocr_engine") == "ocr_space"
+                            && a.overlay_text.is_empty()
+                            && a.ocr_destination.is_none()
+                    })
+                    .unwrap_or(false) =>
                 {
-                    "云端识字（上传选区）"
+                    if id == TEXT_TRANSLATION {
+                        "文本翻译（上传选区识字）"
+                    } else {
+                        "云端识字（上传选区）"
+                    }
                 }
                 Action::Run(id) => COMMANDS.iter().find(|a| a.0 == id).map_or("", |a| a.1),
                 Action::Style => "颜色与线宽",
@@ -1096,7 +1141,7 @@ impl Snip {
             );
         }
     }
-    unsafe fn result(&self) -> Option<Picture> {
+    unsafe fn result(&self, include_overlay: bool) -> Option<Picture> {
         let area = self.area?;
         render(area.right - area.left, area.bottom - area.top, |dc| {
             self.image.draw(
@@ -1105,7 +1150,11 @@ impl Snip {
                 area,
             );
             SetViewportOrgEx(dc, -area.left, -area.top, null_mut());
-            for mark in &self.marks {
+            for mark in self
+                .marks
+                .iter()
+                .filter(|mark| include_overlay || !mark.overlay)
+            {
                 mark.draw(dc, &self.image);
             }
         })
@@ -1168,6 +1217,10 @@ pub unsafe fn start() {
     }));
     foreground(hwnd);
 }
+pub unsafe fn ocr_image() -> Option<Picture> {
+    SNIP.with_borrow(|s| s.as_ref()?.result(false))
+}
+
 pub fn set_layout(layout: Option<Layout>, lines: Vec<LineBox>) {
     SNIP.with_borrow_mut(|s| {
         if let Some(scene) = s.as_mut() {
@@ -1379,6 +1432,7 @@ unsafe fn action(hwnd: HWND, button: i32) {
         SNIP.with_borrow_mut(|s| {
             if let Some(s) = s {
                 if let Some(m) = s.marks.pop() {
+                    m.invalidate_ocr();
                     s.redo.push(m);
                 }
                 s.selected = None;
@@ -1395,9 +1449,7 @@ unsafe fn action(hwnd: HWND, button: i32) {
         if GetCapture() == hwnd {
             ReleaseCapture();
         }
-        if button == 6 {
-            crate::cancel_ocr();
-        }
+        crate::cancel_ocr();
         InvalidateRect(hwnd, null(), 0);
         return;
     }
@@ -1405,18 +1457,23 @@ unsafe fn action(hwnd: HWND, button: i32) {
         DestroyWindow(hwnd);
         return;
     }
-    let Some(image) = SNIP.with_borrow(|s| s.as_ref().and_then(|s| s.result())) else {
+    if button == TEXT_TRANSLATION {
+        crate::request_ocr(crate::OcrDestination::Panel);
+        return;
+    }
+    if button == 2 {
+        if !remove_overlay() {
+            crate::request_ocr(crate::OcrDestination::Overlay);
+        }
+        return;
+    }
+    let Some(image) = SNIP.with_borrow(|s| s.as_ref().and_then(|s| s.result(true))) else {
         return;
     };
     match button {
         1 => {
             pin(image);
             DestroyWindow(hwnd);
-        }
-        2 => {
-            if !remove_overlay() {
-                crate::start_ocr(image);
-            }
         }
         3 => {
             if let Some(path) = file_dialog(hwnd, true, true) {
@@ -1477,12 +1534,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         Some(Action::Color(i)) => {
                             s.color = i;
                             if let Some(mark) = s.selected.and_then(|i| s.marks.get_mut(i)) {
+                                mark.invalidate_ocr();
                                 mark.color = COLORS[i];
                             }
                         }
                         Some(Action::Weight(i)) => {
                             s.line_width = WIDTHS[i];
                             if let Some(mark) = s.selected.and_then(|i| s.marks.get_mut(i)) {
+                                mark.invalidate_ocr();
                                 mark.width = s.line_width;
                                 if mark.tool == Tool::Text {
                                     mark.font_size = 12 + s.line_width * 3;
@@ -1500,23 +1559,28 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 if let Some(r) = s.area {
                     if let Some(side) = handle_at(r, x, y) {
+                        crate::cancel_ocr();
+                        s.layout = None;
                         s.drag = Drag::Resize { side, original: r };
                         return;
                     }
                 }
                 if s.area.is_none_or(|r| !contains(r, x, y)) {
+                    crate::cancel_ocr();
                     s.choose_region(false);
                     s.area = Some(rect(x, y, 0, 0));
                     s.drag = Drag::Region((x, y));
                 } else if s.tool == Tool::Move {
                     s.selected = selection(s, x, y);
                     if let Some(i) = s.selected {
+                        s.marks[i].invalidate_ocr();
                         s.drag = Drag::Move(i, (x, y));
                     }
                 } else if s.tool == Tool::Text {
                     text_mark = Some((x, y));
                 } else {
                     s.selected = None;
+                    crate::cancel_ocr();
                     s.redo.clear();
                     s.marks.push(Mark {
                         tool: s.tool,
@@ -1542,6 +1606,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 {
                     SNIP.with_borrow_mut(|s| {
                         if let Some(s) = s {
+                            crate::cancel_ocr();
                             s.marks.push(Mark {
                                 tool: Tool::Text,
                                 points: vec![pos],
@@ -1696,6 +1761,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 {
                     SNIP.with_borrow_mut(|s| {
                         if let Some(m) = s.as_mut().and_then(|s| s.marks.get_mut(i)) {
+                            m.invalidate_ocr();
                             m.text = value;
                             m.color = COLORS[ink];
                             m.font_size = size;
@@ -1718,6 +1784,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     SNIP.with_borrow_mut(|s| {
                         if let Some(s) = s {
                             if let Some(i) = s.selected.take() {
+                                s.marks[i].invalidate_ocr();
                                 s.redo.push(s.marks.remove(i));
                             }
                         }
@@ -1727,6 +1794,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 89 if key_down(VK_CONTROL) => SNIP.with_borrow_mut(|s| {
                     if let Some(s) = s {
                         if let Some(m) = s.redo.pop() {
+                            m.invalidate_ocr();
                             s.marks.push(m);
                         }
                     }
@@ -1735,6 +1803,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 65 if key_down(VK_CONTROL) => action(hwnd, 7),
                 80 if key_down(VK_CONTROL) => action(hwnd, 1),
                 83 if key_down(VK_CONTROL) => action(hwnd, 3),
+                84 if key_down(VK_CONTROL) && lp & (1 << 30) == 0 => action(hwnd, TEXT_TRANSLATION),
                 _ => {}
             }
             InvalidateRect(hwnd, null(), 0);

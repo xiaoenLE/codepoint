@@ -741,7 +741,7 @@ impl Panel {
                 self.pinned.set(!self.pinned.get());
                 SetWindowPos(
                     self.hwnd,
-                    if self.pinned.get() {
+                    if self.pinned.get() || self.overlay.get() {
                         HWND_TOPMOST
                     } else {
                         HWND_NOTOPMOST
@@ -1233,10 +1233,12 @@ pub unsafe fn open(
             // would synchronously start the user's IME before the first paint.
             let mut r: RECT = zeroed();
             GetClientRect(ui.hwnd, &mut r);
-            let z = if ui.pinned.get() {
+            // The snipping canvas is topmost. Keep the OCR panel above it even
+            // when the user has unpinned the regular translation window.
+            let z = if ui.pinned.get() || overlay {
                 HWND_TOPMOST
             } else {
-                HWND_TOP
+                HWND_NOTOPMOST
             };
             SetWindowPos(
                 ui.hwnd,
@@ -1258,13 +1260,13 @@ pub unsafe fn open(
             }
             ShowWindow(
                 ui.hwnd,
-                if automatic {
+                if automatic && !overlay {
                     SW_SHOWNOACTIVATE
                 } else {
                     SW_SHOW
                 },
             );
-            if !automatic {
+            if !automatic || overlay {
                 SetForegroundWindow(ui.hwnd);
                 SetFocus(ui.fields[0]);
             }

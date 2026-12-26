@@ -33,8 +33,11 @@ impl Entry {
             data: bytes.into(),
         }
     }
+    pub fn is_text(&self) -> bool {
+        self.format == CF_UNICODETEXT as u32
+    }
     pub fn as_text(&self) -> Option<String> {
-        (self.format == CF_UNICODETEXT as u32).then(|| decode(&self.data))
+        self.is_text().then(|| decode(&self.data))
     }
     pub fn label(&self) -> String {
         match self.format {
@@ -42,6 +45,21 @@ impl Entry {
             f if f == CF_HDROP as u32 => "文件".into(),
             _ => "图片".into(),
         }
+    }
+    pub fn sample(&self) -> String {
+        // List rows only need a short prefix, even for multi-megabyte clipboard text.
+        let preview = if self.is_text() {
+            decode(&self.data[..self.data.len().min(512)])
+        } else {
+            self.preview()
+        };
+        preview
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(48)
+            .collect()
     }
     pub fn preview(&self) -> String {
         if let Some(text) = self.as_text() {
@@ -271,14 +289,15 @@ impl Open {
             // Windows lists a synthesized CF_BITMAP next to the DIB. Asking for
             // it can fail even though the DIB is intact; the DIB is what gets
             // saved and restores the bitmap, so skip the device bitmap.
-            if has_dib && matches!(kind, CF_BITMAP | CF_DSPBITMAP) {
-                format = EnumClipboardFormats(format);
+            // Only advance at the top of the loop. Advancing here too skips the
+            // next format or restarts enumeration if this was the last one.
+            if has_dib && kind == CF_BITMAP {
                 continue;
             }
             let handle = GetClipboardData(format);
             if handle.is_null() {
-                format = EnumClipboardFormats(format);
-                continue;
+                // Do not empty the clipboard if a delayed format cannot be saved.
+                return None;
             }
             let size = match kind {
                 CF_BITMAP | CF_DSPBITMAP => {
@@ -444,7 +463,7 @@ pub unsafe fn copy_selection(
     if GetClipboardSequenceNumber() != prior {
         return Err(CopyError::OtherWriter);
     }
-    if !ctrl_key(b'C' as u16) {
+    if !ctrl_key(origin, b'C' as u16) {
         return Err(CopyError::Denied);
     }
     let target = crate::win::hwnd(origin.window);
@@ -510,6 +529,12 @@ pub fn push(history: &mut Vec<Entry>, entry: Entry) {
 }
 
 static TEMPORARY: AtomicBool = AtomicBool::new(false);
+// WM_CLIPBOARDUPDATE can arrive after the worker has released Temporary.
+static RESTORED_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+
+pub fn restored_sequence(sequence: u32) -> bool {
+    sequence != 0 && RESTORED_SEQUENCE.load(Ordering::Acquire) == sequence
+}
 
 pub fn temporary() -> bool {
     TEMPORARY.load(Ordering::Acquire)
@@ -518,7 +543,8 @@ pub fn temporary() -> bool {
 struct Temporary;
 impl Temporary {
     unsafe fn claim(origin: crate::input::Focus) -> Result<Self, PasteError> {
-        let deadline = Instant::now() + Duration::from_millis(250);
+        // A successful paste keeps its temporary content available for 320 ms.
+        let deadline = Instant::now() + Duration::from_millis(750);
         while crate::input::focus() == origin {
             if TEMPORARY
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -546,16 +572,22 @@ pub enum PasteError {
     Busy,
     CannotBackup,
     SendFailed,
+    Partial,
     RestoreFailed,
 }
 
 impl PasteError {
+    fn can_retry(self) -> bool {
+        matches!(self, Self::Busy | Self::CannotBackup | Self::SendFailed)
+    }
+
     pub fn message(self) -> Option<&'static str> {
         match self {
             Self::FocusChanged => None,
             Self::Busy => Some("剪贴板正在使用，请稍后重试粘贴。"),
             Self::CannotBackup => Some("当前剪贴板内容无法安全备份，补全未插入。"),
-            Self::SendFailed => Some("目标程序未接受粘贴，请检查窗口权限。"),
+            Self::SendFailed => Some("目标程序未接受粘贴，请检查窗口权限或松开修饰键。"),
+            Self::Partial => Some("按键仅部分发送，已停止重试，请检查目标窗口中的内容。"),
             Self::RestoreFailed => Some("原剪贴板恢复失败，请检查是否有应用正在锁定剪贴板。"),
         }
     }
@@ -574,23 +606,35 @@ unsafe fn wait_for_clipboard(owner: HWND, limit: Duration) -> Option<Open> {
     }
 }
 
-// 剪贴板粘贴链路不可用（被别的程序占用、内容无法备份、修饰键没松开等）时，
-// 退回逐字符输入。Unicode 注入不依赖剪贴板和组合键，内容仍然能落进目标窗口，
-// 不会出现“快捷键被吞掉却什么都没写进去”的异常。
-unsafe fn type_fallback(
+pub unsafe fn paste_normalized(
+    owner: HWND,
     origin: crate::input::Focus,
-    value: &str,
-    erase: usize,
-    preserve_shift: bool,
-    failure: PasteError,
+    settings: &crate::config::Settings,
 ) -> Result<(), PasteError> {
-    if crate::input::focus() != origin {
-        return Err(PasteError::FocusChanged);
+    // Claim before reading: a second Ctrl+V must not normalize a temporary snippet.
+    let temporary = Temporary::claim(origin)?;
+    let sequence = GetClipboardSequenceNumber();
+    let normalized = capture(owner)
+        .and_then(|entry| entry.as_text())
+        .and_then(|value| {
+            let converted = crate::input::normalize(settings, &value);
+            (value != converted).then_some(converted)
+        });
+    if sequence != GetClipboardSequenceNumber() {
+        return Err(PasteError::Busy);
     }
-    if crate::win::type_keys(value, erase, preserve_shift) {
+    if let Some(value) = normalized {
+        let entry = Entry::text(&value.replace("\r\n", "\n").replace('\n', "\r\n"));
+        match paste_entries(&temporary, owner, origin, vec![entry], 0) {
+            Err(error) if error.can_retry() && sequence == GetClipboardSequenceNumber() => {}
+            result => return result,
+        }
+    }
+    // Never simulate newlines from clipboard text as Enter in a terminal.
+    if ctrl_key(origin, b'V' as u16) {
         Ok(())
     } else {
-        Err(failure)
+        Err(PasteError::SendFailed)
     }
 }
 
@@ -601,52 +645,75 @@ pub unsafe fn paste_text(
     erase: usize,
     preserve_shift: bool,
 ) -> Result<(), PasteError> {
+    if preserve_shift && crate::win::key_down(0x10) {
+        crate::win::ime_shift_guard();
+    }
+    let plain = value.replace("\r\n", "\n").replace('\n', "\r\n");
+    let result = Temporary::claim(origin)
+        .and_then(|guard| paste_entries(&guard, owner, origin, vec![Entry::text(&plain)], erase));
+    match result {
+        Err(error) if error.can_retry() => {
+            // The clipboard and its lock have been released. Never replay partial input.
+            if crate::input::focus() != origin {
+                return Err(PasteError::FocusChanged);
+            }
+            if crate::win::type_keys(origin, value, erase, preserve_shift) {
+                Ok(())
+            } else {
+                Err(PasteError::Partial)
+            }
+        }
+        other => other,
+    }
+}
+
+pub unsafe fn paste_history(
+    owner: HWND,
+    origin: crate::input::Focus,
+    entry: Entry,
+) -> Result<(), PasteError> {
+    let entries = expand_entries(&[entry]);
+    let guard = Temporary::claim(origin)?;
+    paste_entries(&guard, owner, origin, entries, 0)
+}
+
+unsafe fn paste_entries(
+    _guard: &Temporary,
+    owner: HWND,
+    origin: crate::input::Focus,
+    mut entries: Vec<Entry>,
+    erase: usize,
+) -> Result<(), PasteError> {
     let focused = || crate::input::focus() == origin;
     if !focused() {
         return Err(PasteError::FocusChanged);
     }
-    if preserve_shift && crate::win::key_down(0x10) {
-        crate::win::ime_shift_guard();
-    }
-    // 等物理修饰键松开，但不再死等 650ms：超时就放弃 Ctrl+V 改用逐字符输入，
-    // 免得用户一直按着 Shift 时补全被拖到超时后直接丢失。
-    let release = Instant::now() + Duration::from_millis(180);
+    let release = Instant::now() + Duration::from_millis(450);
     while crate::win::modifiers_down() {
         if !focused() {
             return Err(PasteError::FocusChanged);
         }
         if Instant::now() >= release {
-            return type_fallback(origin, value, erase, preserve_shift, PasteError::SendFailed);
+            return Err(PasteError::SendFailed);
         }
         std::thread::sleep(Duration::from_millis(8));
     }
 
-    let _temporary = match Temporary::claim(origin) {
-        Ok(guard) => guard,
-        Err(PasteError::Busy) => {
-            return type_fallback(origin, value, erase, preserve_shift, PasteError::Busy)
-        }
-        Err(error) => return Err(error),
-    };
     let marker = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
     // Windows 10/11 的剪贴板历史与云同步会读取这两个标记；写入 0 让这段临时
     // 补全文本既不进 Win+V 历史，也不上传云端，减少被系统剪贴板功能改写的可能。
     let history_block = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
     let cloud_block = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
     if marker == 0 {
-        return type_fallback(origin, value, erase, preserve_shift, PasteError::CannotBackup);
+        return Err(PasteError::CannotBackup);
     }
     static SERIAL: AtomicU32 = AtomicU32::new(0);
     let token = SERIAL.fetch_add(1, Ordering::Relaxed).to_le_bytes();
-    let plain = value.replace("\r\n", "\n").replace('\n', "\r\n");
     let zero = [0u8; 4];
-    let mut entries = vec![
-        Entry::text(&plain),
-        Entry {
-            format: marker,
-            data: token.to_vec().into(),
-        },
-    ];
+    entries.push(Entry {
+        format: marker,
+        data: token.to_vec().into(),
+    });
     if history_block != 0 {
         entries.push(Entry {
             format: history_block,
@@ -659,24 +726,15 @@ pub unsafe fn paste_text(
             data: zero.to_vec().into(),
         });
     }
-    let mut paste = Vec::with_capacity(entries.len());
-    for entry in &entries {
-        match Payload::from_entry(entry) {
-            Some(payload) => paste.push(payload),
-            None => {
-                return type_fallback(origin, value, erase, preserve_shift, PasteError::CannotBackup)
-            }
-        }
-    }
+    let mut paste = entries
+        .iter()
+        .map(|entry| Payload::from_entry(entry))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(PasteError::CannotBackup)?;
 
     let mut previous = {
-        let open = match wait_for_clipboard(owner, Duration::from_millis(350)) {
-            Some(open) => open,
-            None => return type_fallback(origin, value, erase, preserve_shift, PasteError::Busy),
-        };
-        let Some(mut snapshot) = open.snapshot_for_paste() else {
-            return type_fallback(origin, value, erase, preserve_shift, PasteError::CannotBackup);
-        };
+        let open = wait_for_clipboard(owner, Duration::from_millis(350)).ok_or(PasteError::Busy)?;
+        let mut snapshot = open.snapshot_for_paste().ok_or(PasteError::CannotBackup)?;
         if !focused() {
             return Err(PasteError::FocusChanged);
         }
@@ -686,11 +744,9 @@ pub unsafe fn paste_text(
                 if open.replace(&mut snapshot) != Some(true) {
                     return Err(PasteError::RestoreFailed);
                 }
-                return type_fallback(origin, value, erase, preserve_shift, PasteError::SendFailed);
+                return Err(PasteError::SendFailed);
             }
-            None => {
-                return type_fallback(origin, value, erase, preserve_shift, PasteError::SendFailed)
-            }
+            None => return Err(PasteError::SendFailed),
         }
         snapshot
     };
@@ -703,40 +759,35 @@ pub unsafe fn paste_text(
         let open = wait_for_clipboard(owner, Duration::from_millis(350));
         open.is_some_and(|_open| is_ours())
     };
-    let mut fallback = false;
     let result = if !focused() {
         Err(PasteError::FocusChanged)
     } else if !can_paste {
         // 剪贴板在写入后被别的程序改写：不要发退格/Ctrl+V，恢复交给后面的清理逻辑。
-        fallback = true;
         Err(PasteError::SendFailed)
     } else {
-        match crate::win::paste_keys(erase) {
+        match crate::win::paste_keys(origin, erase) {
             crate::win::PasteKeys::Sent => {
                 // 给 Win11 记事本、WinUI / Electron 这类异步读取剪贴板的程序留足时间，
                 // 恢复太快会读到旧剪贴板或粘贴失败。
                 std::thread::sleep(Duration::from_millis(320));
                 Ok(())
             }
-            crate::win::PasteKeys::NotSent => {
-                fallback = true;
-                Err(PasteError::SendFailed)
-            }
-            crate::win::PasteKeys::Partial => Err(PasteError::SendFailed),
+            crate::win::PasteKeys::NotSent => Err(PasteError::SendFailed),
+            crate::win::PasteKeys::Partial => Err(PasteError::Partial),
         }
     };
     // 先校验剪贴板还是我们写入的临时内容，再恢复原内容；如果期间用户又复制了
     // 新内容（token 已消失），绝不覆盖，避免“粘贴补全把用户刚复制的东西冲掉”。
-    let restored = match wait_for_clipboard(owner, Duration::from_millis(900)) {
-        Some(open) => !is_ours() || open.replace(&mut previous) == Some(true),
-        None => !is_ours(),
-    };
-    if !restored {
-        return Err(PasteError::RestoreFailed);
+    // GetClipboardData requires an open clipboard. A timeout cannot prove ownership changed.
+    let open =
+        wait_for_clipboard(owner, Duration::from_millis(900)).ok_or(PasteError::RestoreFailed)?;
+    if is_ours() {
+        if open.replace(&mut previous) != Some(true) {
+            return Err(PasteError::RestoreFailed);
+        }
+        RESTORED_SEQUENCE.store(GetClipboardSequenceNumber(), Ordering::Release);
     }
-    if fallback && focused() {
-        return type_fallback(origin, value, erase, preserve_shift, PasteError::SendFailed);
-    }
+
     result
 }
 
@@ -744,6 +795,24 @@ pub unsafe fn paste_text(
 mod tests {
     use super::*;
     use crate::screenshot::Picture;
+
+    #[test]
+    fn only_failures_before_input_allow_retry() {
+        for error in [
+            PasteError::Busy,
+            PasteError::CannotBackup,
+            PasteError::SendFailed,
+        ] {
+            assert!(error.can_retry());
+        }
+        for error in [
+            PasteError::Partial,
+            PasteError::RestoreFailed,
+            PasteError::FocusChanged,
+        ] {
+            assert!(!error.can_retry());
+        }
+    }
 
     #[test]
     fn image_entries_expand_to_png_and_dib_when_restored() {

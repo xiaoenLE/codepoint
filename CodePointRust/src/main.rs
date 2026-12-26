@@ -91,6 +91,7 @@ struct App {
     panel: HWND,
     generation: u64,
     ocr_generation: u64,
+    ocr_destination: Option<OcrDestination>,
     ai_generation: u64,
     ai_origin: Option<Focus>,
     ai_cancellation: Option<Arc<AtomicBool>>,
@@ -102,6 +103,7 @@ struct App {
     saved: Vec<(i32, u32, u32)>,
     conflicts: Vec<String>,
     clipboard_sequence: u32,
+    clipboard_retries: u8,
     tray: bool,
     pending_ai: Option<String>,
     hotkeys_suspended: bool,
@@ -711,6 +713,44 @@ unsafe fn history(origin: Focus) {
     };
     surface::show_history(entries, origin);
 }
+unsafe fn capture_history(hwnd: HWND) {
+    let sequence = GetClipboardSequenceNumber();
+    let enabled = with_app(|app| {
+        sequence != app.clipboard_sequence
+            && app.settings.on("clipboard_history_enabled")
+            && app.settings.on("global_enabled")
+    })
+    .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    if clipboard::restored_sequence(sequence)
+        || SELECTING.load(Ordering::Acquire)
+        || (clipboard::temporary() && GetClipboardOwner() == hwnd)
+    {
+        update(|app| app.clipboard_sequence = sequence);
+        return;
+    }
+    let Some(entry) = clipboard::capture(hwnd) else {
+        // Some writers still hold the clipboard when the notification arrives.
+        let retry = update(|app| {
+            let retry = app.clipboard_retries > 0;
+            app.clipboard_retries = app.clipboard_retries.saturating_sub(1);
+            retry
+        })
+        .unwrap_or(false);
+        if retry {
+            SetTimer(hwnd, 4, 40, None);
+        }
+        return;
+    };
+    update(|app| {
+        app.clipboard_sequence = sequence;
+        clipboard::push(&mut app.history, entry);
+    });
+    surface::sync_history();
+}
+
 pub fn history_count() -> usize {
     with_app(|a| a.history.len()).unwrap_or(0)
 }
@@ -731,6 +771,8 @@ pub unsafe fn paste_history(entry: Entry, origin: Focus) {
     if origin.window == 0 || origin.pid == GetCurrentProcessId() {
         if clipboard::put(owner, &[entry], None) {
             notify("已复制到系统剪贴板。");
+        } else {
+            notify("剪贴板正在使用，复制失败，请重试。");
         }
         return;
     }
@@ -742,22 +784,17 @@ pub unsafe fn paste_history(entry: Entry, origin: Focus) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(55));
         unsafe {
-            if input::focus() != origin
-                || [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
-                    .into_iter()
-                    .any(key_down_fn)
-            {
+            if input::focus() != origin {
                 if clipboard::put(hwnd(worker.1), &[entry], None) {
                     PostMessageW(hwnd(worker.1), WM_APP + 6, 0, 0);
+                } else {
+                    post(&worker, Event::PasteFailed(clipboard::PasteError::Busy));
                 }
-            } else if clipboard::put(hwnd(worker.1), &[entry], None) && input::focus() == origin {
-                ctrl_key(b'V' as u16);
+            } else if let Err(error) = clipboard::paste_history(hwnd(worker.1), origin, entry) {
+                post(&worker, Event::PasteFailed(error));
             }
         }
     });
-}
-fn key_down_fn(k: u16) -> bool {
-    unsafe { key_down(k) }
 }
 pub unsafe fn open_translation(text: &str, automatic: bool, ocr: bool, origin: usize) {
     let Some(s) = settings() else {
@@ -767,6 +804,7 @@ pub unsafe fn open_translation(text: &str, automatic: bool, ocr: bool, origin: u
     update(|a| {
         a.translation_origin = origin;
         a.translation_is_ocr = ocr;
+        a.overlay_pending = 0;
         a.generation = a.generation.wrapping_add(1);
     });
     let engines = translate::engine_mask(&s);
@@ -873,6 +911,7 @@ extern "system" fn panel_event(
             2 => i32::from(copy_text(&get_text())),
             4 => {
                 if screenshot::is_open() {
+                    screenshot::remove_overlay();
                     screenshot::apply_overlay(get_text());
                     1
                 } else {
@@ -940,7 +979,35 @@ extern "system" fn panel_event(
         }
     }
 }
-pub fn start_ocr(image: screenshot::Picture) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OcrDestination {
+    Overlay,
+    Panel,
+}
+
+unsafe fn request_ocr(destination: OcrDestination) {
+    // A second click during recognition changes where the same result goes.
+    let pending = update(|app| {
+        if app.ocr_destination.is_some() {
+            app.ocr_destination = Some(destination);
+            return true;
+        }
+        false
+    })
+    .unwrap_or(false);
+    if pending {
+        return;
+    }
+    if let Some(text) = with_app(|app| app.overlay_text.clone()).filter(|text| !text.is_empty()) {
+        match destination {
+            OcrDestination::Panel => open_translation(&text, true, true, 0),
+            OcrDestination::Overlay => start_overlay_translation(&text),
+        }
+        return;
+    }
+    let Some(image) = screenshot::ocr_image() else {
+        return;
+    };
     let Some(worker) = worker() else {
         return;
     };
@@ -970,11 +1037,10 @@ pub fn start_ocr(image: screenshot::Picture) {
         unsafe { notify("正在识别，请稍候。") };
         return;
     }
-    update(|a| {
+    let generation = update(|a| {
         a.generation = a.generation.wrapping_add(1);
         a.overlay_pending = 0;
-    });
-    let generation = update(|a| {
+        a.ocr_destination = Some(destination);
         a.ocr_generation = a.ocr_generation.wrapping_add(1);
         a.ocr_generation
     })
@@ -1001,7 +1067,6 @@ pub fn start_ocr(image: screenshot::Picture) {
 fn start_overlay_translation(text: &str) {
     let Some((worker, (s, generation))) = worker().zip(update(|a| {
         a.generation = a.generation.wrapping_add(1);
-        a.overlay_text = text.to_owned();
         a.overlay_pending = 0;
         (Arc::new(a.settings.clone()), a.generation)
     })) else {
@@ -1038,7 +1103,12 @@ fn start_overlay_translation(text: &str) {
 pub fn cancel_ocr() {
     update(|a| {
         a.ocr_generation = a.ocr_generation.wrapping_add(1);
-        a.overlay_pending = 0;
+        a.ocr_destination = None;
+        a.overlay_text.clear();
+        if a.overlay_pending > 0 {
+            a.generation = a.generation.wrapping_add(1);
+            a.overlay_pending = 0;
+        }
     });
     if with_app(|a| a.translation_is_ocr).unwrap_or(false) {
         unsafe {
@@ -1175,7 +1245,10 @@ unsafe fn drain() {
                         _ => None,
                     };
                     if let Some(value) = translated {
-                        update(|a| a.overlay_pending = 0);
+                        update(|a| {
+                            a.overlay_pending = 0;
+                            a.generation = a.generation.wrapping_add(1);
+                        });
                         if screenshot::is_open() {
                             screenshot::apply_overlay(value);
                         }
@@ -1208,10 +1281,17 @@ unsafe fn drain() {
                 {
                     continue;
                 }
+                let Some(destination) = update(|a| a.ocr_destination.take()).flatten() else {
+                    continue;
+                };
                 match result {
                     Ok(ocr) => {
                         screenshot::set_layout(ocr.layout, ocr.lines);
-                        start_overlay_translation(&ocr.text);
+                        update(|a| a.overlay_text = ocr.text.clone());
+                        match destination {
+                            OcrDestination::Panel => open_translation(&ocr.text, true, true, 0),
+                            OcrDestination::Overlay => start_overlay_translation(&ocr.text),
+                        }
                     }
                     Err(error) => notify(&error),
                 }
@@ -1263,32 +1343,8 @@ unsafe fn drain() {
                     continue;
                 };
                 std::thread::spawn(move || unsafe {
-                    if input::focus() != origin {
-                        return;
-                    }
-                    let owner = hwnd(worker.1);
-                    let sequence = GetClipboardSequenceNumber();
-                    let normalized = clipboard::capture(owner)
-                        .and_then(|e| e.as_text())
-                        .and_then(|value| {
-                            let converted = input::normalize(&s, &value);
-                            (value != converted).then_some(converted)
-                        });
-                    if sequence != GetClipboardSequenceNumber() || input::focus() != origin {
-                        return;
-                    }
-                    if let Some(value) = normalized {
-                        if let Err(error) = clipboard::paste_text(owner, origin, &value, 0, false) {
-                            // 规范化粘贴失败时退回普通粘贴，用户按下的 Ctrl+V 不会白按。
-                            let fallback = !matches!(error, clipboard::PasteError::FocusChanged)
-                                && input::focus() == origin
-                                && ctrl_key(b'V' as u16);
-                            if !fallback && !matches!(error, clipboard::PasteError::FocusChanged) {
-                                post(&worker, Event::PasteFailed(error));
-                            }
-                        }
-                    } else if !ctrl_key(b'V' as u16) {
-                        post(&worker, Event::InsertionFailed);
+                    if let Err(error) = clipboard::paste_normalized(hwnd(worker.1), origin, &s) {
+                        post(&worker, Event::PasteFailed(error));
                     }
                 });
             }
@@ -1339,7 +1395,7 @@ fn inject(target: Focus, text: String, erase: usize, as_paste: bool, preserve_sh
                     ) {
                         post(&worker, Event::PasteFailed(error));
                     }
-                } else if !type_keys(&job.text, job.erase, shift) {
+                } else if !type_keys(job.target, &job.text, job.erase, shift) {
                     post(&worker, Event::InsertionFailed);
                 }
             }
@@ -1391,23 +1447,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_CLIPBOARDUPDATE => {
-            let sequence = GetClipboardSequenceNumber();
-            let capture = update(|a| {
-                if sequence == a.clipboard_sequence
-                    || !a.settings.on("clipboard_history_enabled")
-                    || !a.settings.on("global_enabled")
-                {
-                    return false;
-                }
-                a.clipboard_sequence = sequence;
-                !SELECTING.load(Ordering::Acquire) && !clipboard::temporary()
-            })
-            .unwrap_or(false);
-            if capture {
-                if let Some(entry) = clipboard::capture(hwnd) {
-                    update(|a| clipboard::push(&mut a.history, entry));
-                }
-            }
+            KillTimer(hwnd, 4);
+            update(|app| app.clipboard_retries = 5);
+            capture_history(hwnd);
+            0
+        }
+        WM_TIMER if wp == 4 => {
+            KillTimer(hwnd, 4);
+            capture_history(hwnd);
             0
         }
         WM_TIMER if wp == 3 => {
@@ -1611,6 +1658,7 @@ unsafe fn run(args: &[String]) -> i32 {
         panel,
         generation: 0,
         ocr_generation: 0,
+        ocr_destination: None,
         ai_generation: 0,
         ai_origin: None,
         ai_cancellation: None,
@@ -1622,6 +1670,7 @@ unsafe fn run(args: &[String]) -> i32 {
         saved,
         conflicts,
         clipboard_sequence: 0,
+        clipboard_retries: 0,
         tray: false,
         pending_ai: None,
         hotkeys_suspended: standalone,

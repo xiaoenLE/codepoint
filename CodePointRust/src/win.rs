@@ -1,3 +1,4 @@
+use crate::input::{focus, Focus};
 use std::{
     ffi::c_void,
     mem::{size_of, zeroed},
@@ -268,7 +269,16 @@ unsafe fn send_input(events: &[INPUT]) -> bool {
 // 合并掉，目标程序只认到其中一次（退格 3 次只删掉 2 个字符就是这个原因）。
 // 同一个键的每次按下必须单独调用 SendInput。
 unsafe fn key_press(vk: u16) -> bool {
-    send_input(&[vk_event(vk, 0), vk_event(vk, KEYEVENTF_KEYUP)])
+    let events = [vk_event(vk, 0), vk_event(vk, KEYEVENTF_KEYUP)];
+    match SendInput(2, events.as_ptr(), size_of::<INPUT>() as i32) {
+        2 => true,
+        1 => {
+            // Release a partially sent key, without repeating its action.
+            release_key(vk);
+            false
+        }
+        _ => false,
+    }
 }
 
 // 带上虚拟键对应的扫描码：Win11 的新版记事本、WinUI / Electron 等 TSF 应用
@@ -288,7 +298,7 @@ pub unsafe fn modifiers_down() -> bool {
 // 只发 key-up 可能被系统丢掉；Ctrl/Shift 这类单独按没有副作用的键，
 // 补一对 down+up 才能把“残留在按下”的状态真正抬起来。
 // Alt/Win 单独按下会打开菜单或开始菜单，永远只发 key-up。
-unsafe fn release_modifier(vk: u16) -> bool {
+unsafe fn release_key(vk: u16) -> bool {
     for attempt in 0..3 {
         if send_input(&[vk_event(vk, KEYEVENTF_KEYUP)]) {
             return true;
@@ -307,31 +317,33 @@ unsafe fn release_modifier(vk: u16) -> bool {
     false
 }
 
-pub unsafe fn send_backspaces(count: usize) -> bool {
-    let mut ok = true;
-    for index in 0..count {
-        ok &= key_press(VK_BACK);
-        if index + 1 < count {
-            // 每次退格之间留出处理时间，Win11 输入法/编辑框才不会把连续退格合并。
-            std::thread::sleep(Duration::from_millis(10));
+unsafe fn send_backspaces(origin: Focus, count: usize) -> bool {
+    for _ in 0..count {
+        // A held Ctrl turns Backspace into "delete word". Stop before the next key.
+        if focus() != origin || modifiers_down() || !key_press(VK_BACK) {
+            return false;
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    ok
+    true
 }
 
-pub unsafe fn ctrl_key(key: u16) -> bool {
+pub unsafe fn ctrl_key(origin: Focus, key: u16) -> bool {
+    if focus() != origin {
+        return false;
+    }
     // 四步必须分四次 SendInput：合批时 Windows 会把同类按键当自动重复合并，
     // Ctrl 变成“没按下”，Ctrl+V 就会在目标程序里落下一个字面量 V。
     if !send_input(&[vk_event(VK_CONTROL, 0)]) {
         return false;
     }
     std::thread::sleep(Duration::from_millis(10));
-    let down = send_input(&[vk_event(key, 0)]);
+    let down = focus() == origin && send_input(&[vk_event(key, 0)]);
     std::thread::sleep(Duration::from_millis(8));
-    let up = send_input(&[vk_event(key, KEYEVENTF_KEYUP)]);
+    let up = down && release_key(key);
     std::thread::sleep(Duration::from_millis(6));
     // 即使中途失败也要抬起 Ctrl，否则 Ctrl 卡在按下状态，后续热键全部失效。
-    let released = release_modifier(VK_CONTROL);
+    let released = release_key(VK_CONTROL);
     down && up && released
 }
 pub unsafe fn process_image_path(pid: u32) -> Option<String> {
@@ -363,73 +375,68 @@ pub enum PasteKeys {
     Partial,
 }
 
-pub unsafe fn paste_keys(backspaces: usize) -> PasteKeys {
-    if modifiers_down() {
+pub unsafe fn paste_keys(origin: Focus, backspaces: usize) -> PasteKeys {
+    if modifiers_down() || focus() != origin {
         return PasteKeys::NotSent;
     }
-    let mut deleted = 0;
-    for _ in 0..backspaces {
-        if !key_press(VK_BACK) {
-            return if deleted == 0 {
-                PasteKeys::NotSent
-            } else {
-                PasteKeys::Partial
-            };
-        }
-        deleted += 1;
-        std::thread::sleep(Duration::from_millis(10));
+    if !send_backspaces(origin, backspaces) {
+        // SendInput can deliver a key-down without its key-up.
+        return PasteKeys::Partial;
     }
     if backspaces > 0 {
         std::thread::sleep(Duration::from_millis(6));
     }
-    if ctrl_key(b'V' as u16) {
+    if !modifiers_down() && ctrl_key(origin, b'V' as u16) {
         PasteKeys::Sent
     } else {
         PasteKeys::Partial
     }
 }
 
-pub unsafe fn type_keys(value: &str, backspaces: usize, preserve_shift: bool) -> bool {
-    if preserve_shift {
+pub unsafe fn type_keys(
+    origin: Focus,
+    value: &str,
+    backspaces: usize,
+    preserve_shift: bool,
+) -> bool {
+    if focus() != origin {
+        return false;
+    }
+    if preserve_shift && key_down(VK_SHIFT) {
         ime_shift_guard();
         std::thread::sleep(Duration::from_millis(4));
     }
-    if backspaces > 0 {
-        if !send_backspaces(backspaces) {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(12));
+    if !send_backspaces(origin, backspaces) {
+        return false;
     }
-    let mut ok = true;
-    // 一次塞太多字符时 Win11 编辑器会丢字，拆成小批（每次 8 个字符）并留出处理时间。
-    let mut batch: Vec<INPUT> = Vec::new();
+    // Keep surrogate pairs in one batch. Recheck focus after every delay.
+    let mut batch = Vec::with_capacity(16);
     let value = value.replace("\r\n", "\n").replace('\r', "\n");
-    for ch in value.encode_utf16() {
-        if ch == 10 || ch == 9 {
-            if !batch.is_empty() {
-                ok &= send_input(&batch);
-                batch.clear();
-                std::thread::sleep(Duration::from_millis(2));
+    for ch in value.chars() {
+        let special = matches!(ch, '\n' | '\t');
+        if !batch.is_empty() && (special || batch.len() + ch.len_utf16() * 2 > 16) {
+            if focus() != origin || !send_input(&batch) {
+                return false;
             }
-            let key = if ch == 10 { VK_RETURN } else { VK_TAB };
-            ok &= key_press(key);
+            batch.clear();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if special {
+            let key = if ch == '\n' { VK_RETURN } else { VK_TAB };
+            if focus() != origin || modifiers_down() || !key_press(key) {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(4));
         } else {
-            batch.extend([
-                key_event(0, ch, KEYEVENTF_UNICODE),
-                key_event(0, ch, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
-            ]);
-            if batch.len() >= 16 {
-                ok &= send_input(&batch);
-                batch.clear();
-                std::thread::sleep(Duration::from_millis(2));
+            for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+                batch.extend([
+                    key_event(0, unit, KEYEVENTF_UNICODE),
+                    key_event(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+                ]);
             }
         }
     }
-    if !batch.is_empty() {
-        ok &= send_input(&batch);
-    }
-    ok
+    batch.is_empty() || (focus() == origin && send_input(&batch))
 }
 pub fn hwnd(raw: usize) -> HWND {
     raw as *mut c_void
