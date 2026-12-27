@@ -1,3 +1,4 @@
+mod scroll;
 use crate::{
     clipboard::{self, Entry},
     win::*,
@@ -336,6 +337,88 @@ pub fn median_height(mut heights: Vec<f32>) -> f32 {
     heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     heights.get(heights.len() / 2).copied().unwrap_or(0.0)
 }
+pub fn recognize_bands(
+    image: Picture,
+    mut engine: impl FnMut(Picture) -> Result<Ocr, String>,
+) -> Result<Ocr, String> {
+    if image.h <= 3000 {
+        return engine(image);
+    }
+    let stride = image.w as usize * 4;
+    let mut top = 0;
+    let mut output = Ocr {
+        text: String::new(),
+        layout: None,
+        lines: Vec::new(),
+    };
+    while top < image.h {
+        if crate::OCR_CANCELLED.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("已取消识别".into());
+        }
+        // Prefer a quiet scanline between paragraphs over cutting through glyphs.
+        let bottom = if image.h - top <= 3000 {
+            image.h
+        } else {
+            (top + 1850..top + 2250)
+                .min_by_key(|&y| {
+                    let i = y as usize * stride;
+                    let row = &image.pixels[i..i + stride];
+                    let transitions = row
+                        .chunks_exact(4)
+                        .zip(row[4..].chunks_exact(4))
+                        .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 24))
+                        .count();
+                    (transitions, (y - top - 2048).abs())
+                })
+                .unwrap()
+        };
+        let band = Picture {
+            w: image.w,
+            h: bottom - top,
+            pixels: image.pixels[top as usize * stride..bottom as usize * stride].into(),
+        };
+        match engine(band) {
+            Ok(part) => {
+                if !output.text.is_empty() {
+                    output.text.push('\n');
+                }
+                output.text.push_str(&part.text);
+                output.lines.extend(part.lines.into_iter().map(|mut line| {
+                    line.top += top;
+                    line.bottom += top;
+                    line
+                }));
+                if let Some(mut layout) = part.layout {
+                    layout.top += top;
+                    layout.bottom += top;
+                    if let Some(prev) = &mut output.layout {
+                        prev.left = prev.left.min(layout.left);
+                        prev.right = prev.right.max(layout.right);
+                        prev.bottom = prev.bottom.max(layout.bottom);
+                    } else {
+                        output.layout = Some(layout);
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.as_str(),
+                    "没有识别到文字" | "未识别到文字，请框选文字后重试。"
+                ) =>
+            {
+                ()
+            }
+            Err(e) => return Err(e),
+        }
+        top = bottom;
+    }
+    if output.text.is_empty() {
+        Err("没有识别到文字".into())
+    } else {
+        Ok(output)
+    }
+}
+
 pub fn recognize(image: Picture) -> Result<Ocr, String> {
     unsafe {
         windows::Win32::System::Com::CoInitializeEx(
@@ -607,8 +690,8 @@ pub const COLORS: [u32; 6] = [
     NAVY,
 ];
 const TEXT_TRANSLATION: i32 = 8;
-const TEXT_BUTTON_EXTRA: i32 = 36;
-const TOOLBAR_W: i32 = 542 + 31 + TEXT_BUTTON_EXTRA;
+const COPY_OCR: i32 = 9;
+const TOOLBAR_W: i32 = 289 + COMMANDS.len() as i32 * 32 + 5;
 const TOOLBAR_H: i32 = 44;
 const PALETTE_W: i32 = 304;
 const PALETTE_H: i32 = 36;
@@ -622,11 +705,13 @@ const WM_MOUSELEAVE: u32 = 0x02a3;
 const WIDTHS: [i32; 3] = [2, 4, 7];
 const SWATCHES: [usize; 6] = [0, 3, 2, 1, 5, 4];
 const COLOR_NAMES: [&str; 6] = ["红色", "蓝色", "绿色", "橙色", "白色", "深蓝"];
-const COMMANDS: [(i32, &str, &str); 9] = [
+const COMMANDS: [(i32, &str, &str); 11] = [
     (6, "重选", "\u{e72c}"),
     (7, "全屏  Ctrl+A", "\u{e740}"),
     (2, "识字翻译", "\u{e8c1}"),
-    (TEXT_TRANSLATION, "文本翻译  Ctrl+T", "文本翻译"),
+    (scroll::START, "向下滚动截图  Ctrl+L", ""),
+    (COPY_OCR, "识别并复制文字  Ctrl+O", ""),
+    (TEXT_TRANSLATION, "文本翻译  Ctrl+T", ""),
     (1, "钉图  Ctrl+P", "\u{e718}"),
     (0, "撤销  Ctrl+Z", "\u{e7a7}"),
     (3, "保存 PNG  Ctrl+S", "\u{e74e}"),
@@ -641,6 +726,64 @@ fn centered(r: RECT, size: i32) -> RECT {
         size,
         size,
     )
+}
+
+unsafe fn capture_icon(dc: HDC, r: RECT, id: i32) {
+    let r = centered(r, 18);
+    let pen = CreatePen(PS_SOLID, 1, INK);
+    let old = SelectObject(dc, pen);
+    let line = |path: &[(i32, i32)]| {
+        let points = path
+            .iter()
+            .map(|&(x, y)| POINT {
+                x: r.left + x,
+                y: r.top + y,
+            })
+            .collect::<Vec<_>>();
+        Polyline(dc, points.as_ptr(), points.len() as i32);
+    };
+    match id {
+        scroll::START => {
+            line(&[(2, 6), (2, 2), (15, 2), (15, 6)]);
+            line(&[(2, 11), (2, 15), (15, 15), (15, 11)]);
+            line(&[(9, 5), (9, 12)]);
+            line(&[(6, 9), (9, 12), (12, 9)]);
+        }
+        COPY_OCR => {
+            for (x, y, dx, dy) in [
+                (2, 2, 3, 3),
+                (15, 2, -3, 3),
+                (2, 15, 3, -3),
+                (15, 15, -3, -3),
+            ] {
+                line(&[(x + dx, y), (x, y), (x, y + dy)]);
+            }
+            line(&[(5, 7), (5, 5), (12, 5), (12, 7)]);
+            line(&[(9, 5), (9, 12)]);
+            line(&[(7, 12), (11, 12)]);
+        }
+        TEXT_TRANSLATION => {
+            line(&[
+                (3, 2),
+                (14, 2),
+                (16, 4),
+                (16, 11),
+                (14, 13),
+                (9, 13),
+                (5, 16),
+                (5, 13),
+                (3, 13),
+                (1, 11),
+                (1, 4),
+                (3, 2),
+            ]);
+            line(&[(6, 11), (9, 5), (12, 11)]);
+            line(&[(7, 9), (11, 9)]);
+        }
+        _ => {}
+    }
+    SelectObject(dc, old);
+    DeleteObject(pen);
 }
 
 unsafe fn tool_icon(dc: HDC, r: RECT, tool: Tool, ink: u32) {
@@ -761,6 +904,9 @@ enum Drag {
     },
 }
 struct Snip {
+    scroll: Option<scroll::Scroll>,
+    auto_ocr: Option<crate::OcrDestination>,
+    cursor: Option<(i32, i32)>,
     hwnd: HWND,
     image: Picture,
     area: Option<RECT>,
@@ -818,6 +964,9 @@ impl Snip {
                 let r = box_between(start, (x, y));
                 self.area =
                     (!canceled && r.right - r.left >= 4 && r.bottom - r.top >= 4).then_some(r);
+                if self.area.is_some() {
+                    LAST_REGION.set(self.area);
+                }
             }
             Drag::Resize { side, original } => {
                 self.area = Some(if canceled {
@@ -825,6 +974,9 @@ impl Snip {
                 } else {
                     resized(original, side, (x, y))
                 });
+                if !canceled {
+                    LAST_REGION.set(self.area);
+                }
             }
             Drag::Draw if canceled => {
                 self.marks.pop();
@@ -885,28 +1037,8 @@ impl Snip {
             Action::Tool(n) => (self.toolbar(), TOOLBAR_W, 27 + n as i32 * 32, 6, 30, 32),
             Action::Style => (self.toolbar(), TOOLBAR_W, 251, 6, 30, 32),
             Action::Run(id) => {
-                let i = COMMANDS.iter().position(|a| a.0 == id).unwrap_or(0) as i32;
-                let offset = if COMMANDS[..i as usize]
-                    .iter()
-                    .any(|cmd| cmd.0 == TEXT_TRANSLATION)
-                {
-                    TEXT_BUTTON_EXTRA
-                } else {
-                    0
-                };
-                let width = if id == TEXT_TRANSLATION {
-                    29 + TEXT_BUTTON_EXTRA
-                } else {
-                    29
-                };
-                (
-                    self.toolbar(),
-                    TOOLBAR_W,
-                    289 + i * 31 + offset,
-                    6,
-                    width,
-                    32,
-                )
+                let i = COMMANDS.iter().position(|cmd| cmd.0 == id).unwrap_or(0) as i32;
+                (self.toolbar(), TOOLBAR_W, 289 + 32 * i, 6, 30, 32)
             }
             Action::Grip => (self.toolbar(), TOOLBAR_W, 4, 6, 20, 32),
         };
@@ -974,22 +1106,18 @@ impl Snip {
         fill(dc, rect(commands.left - 4, bar.top + 12, 1, 20), BAR_EDGE);
         for (id, _, icon) in COMMANDS {
             let r = self.highlight(dc, Action::Run(id), id == 4);
-            label(
-                dc,
-                r,
-                icon,
-                if id == TEXT_TRANSLATION {
-                    self.font
-                } else {
-                    self.icons
-                },
-                if matches!(id, 4 | TEXT_TRANSLATION) {
-                    BLUE
-                } else {
-                    INK
-                },
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
+            if icon.is_empty() {
+                capture_icon(dc, r, id);
+            } else {
+                label(
+                    dc,
+                    r,
+                    icon,
+                    self.icons,
+                    if id == 4 { BLUE } else { INK },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
         }
         if self.styles_open {
             let palette = self.palette();
@@ -1019,7 +1147,7 @@ impl Snip {
             let title = match action {
                 Action::Tool(i) => TOOLS[i].1,
                 Action::Run(2) if self.marks.iter().any(|m| m.overlay) => "撤销贴图",
-                Action::Run(id @ (2 | TEXT_TRANSLATION))
+                Action::Run(id @ (2 | TEXT_TRANSLATION | COPY_OCR))
                     if crate::with_app(|a| {
                         a.settings.text("ocr_engine") == "ocr_space"
                             && a.overlay_text.is_empty()
@@ -1077,6 +1205,16 @@ impl Snip {
         }
     }
 
+    fn color_at_cursor(&self) -> Option<String> {
+        let (x, y) = self.cursor?;
+        if self.area.is_some() || !contains(self.image.area(), x, y) {
+            return None;
+        }
+        let i = (y as usize * self.image.w as usize + x as usize) * 4;
+        let p = self.image.pixels.get(i..i + 3)?;
+        Some(format!("#{:02X}{:02X}{:02X}", p[2], p[1], p[0]))
+    }
+
     unsafe fn paint(&self, dc: HDC) {
         self.image.draw(dc, self.image.area(), self.image.area());
         shade(dc, self.image.w, self.image.h);
@@ -1129,12 +1267,63 @@ impl Snip {
                 self.paint_toolbar(dc);
             }
         } else {
+            if let (Some((x, y)), Some(hex)) = (self.cursor, self.color_at_cursor()) {
+                let left = if x + 150 < self.image.w {
+                    x + 20
+                } else {
+                    x - 150
+                };
+                let top = if y + 180 < self.image.h {
+                    y + 20
+                } else {
+                    y - 180
+                };
+                fill(dc, rect(left, top, 130, 158), NAVY);
+                SetStretchBltMode(dc, COLORONCOLOR);
+                let sx = (x - 7).clamp(0, (self.image.w - 15).max(0));
+                let sy = (y - 7).clamp(0, (self.image.h - 15).max(0));
+                StretchDIBits(
+                    dc,
+                    left + 5,
+                    top + 5,
+                    120,
+                    120,
+                    sx,
+                    self.image.h - sy - 15,
+                    15,
+                    15,
+                    self.image.pixels.as_ptr().cast(),
+                    &bitmap_info(self.image.w, self.image.h),
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                let px = left + 5 + (x - sx) * 8;
+                let py = top + 5 + (y - sy) * 8;
+                let brush = CreateSolidBrush(BLUE);
+                FrameRect(dc, &rect(px - 1, py - 1, 10, 10), brush);
+                DeleteObject(brush);
+                label(
+                    dc,
+                    rect(left, top + 125, 130, 33),
+                    &format!("{hex}  C 复制"),
+                    self.font,
+                    WHITE,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
             let b = rect((self.image.w - 410) / 2, 18, 410, 42);
             round(dc, b, NAVY, NAVY, 18);
             label(
                 dc,
                 b,
-                "拖动框选       Ctrl+A 全屏       Esc 取消",
+                if self.auto_ocr.is_some()
+                    && crate::with_settings(|s| s.text("ocr_engine") == "ocr_space")
+                        .unwrap_or(false)
+                {
+                    "松开后上传选区到 OCR.Space 识字       Esc 取消"
+                } else {
+                    "拖动框选     R 恢复上次选区     Ctrl+A 全屏     Esc 取消"
+                },
                 self.font,
                 WHITE,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -1142,6 +1331,9 @@ impl Snip {
         }
     }
     unsafe fn result(&self, include_overlay: bool) -> Option<Picture> {
+        if let Some(scroll) = &self.scroll {
+            return Some(scroll.picture());
+        }
         let area = self.area?;
         render(area.right - area.left, area.bottom - area.top, |dc| {
             self.image.draw(
@@ -1165,6 +1357,90 @@ pub unsafe fn initialize() {
     class(w!("CodePointRustSnip"), Some(proc), IDC_CROSS);
     class(w!("CodePointRustPin"), Some(pin_proc), IDC_ARROW);
 }
+pub(super) unsafe fn start_for_ocr(destination: crate::OcrDestination) {
+    if is_open() {
+        return;
+    }
+    start();
+    SNIP.with_borrow_mut(|s| {
+        if let Some(s) = s {
+            s.auto_ocr = Some(destination);
+        }
+    });
+}
+
+unsafe fn finish_auto_ocr() {
+    let dest = SNIP.with_borrow_mut(|s| {
+        let s = s.as_mut()?;
+        s.area?;
+        s.auto_ocr.take()
+    });
+    if let Some(dest) = dest {
+        crate::request_ocr(dest);
+    }
+}
+
+thread_local! {
+    static LAST_REGION: std::cell::Cell<Option<RECT>> = const {std::cell::Cell::new(None)};
+}
+static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub unsafe fn quick_save() {
+    use std::sync::atomic::Ordering;
+    if is_open() || SAVING.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(worker) = crate::worker() else {
+        return;
+    };
+    let mut cursor: POINT = zeroed();
+    let mut monitor: MONITORINFO = zeroed();
+    monitor.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetCursorPos(&mut cursor) == 0
+        || GetMonitorInfoW(
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        ) == 0
+    {
+        crate::notify("找不到鼠标所在的显示器。");
+        return;
+    }
+    let Some(image) = desktop(monitor.rcMonitor) else {
+        crate::notify("无法捕获当前屏幕。");
+        return;
+    };
+    let folder = crate::with_settings(|s| s.text("screenshot_directory").trim().to_owned())
+        .unwrap_or_default();
+    let path = if folder.is_empty() {
+        let Some(path) = file_dialog(crate::host(), true, true) else {
+            return;
+        };
+        path
+    } else {
+        let mut t: SYSTEMTIME = zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        Path::new(&folder).join(format!(
+            "CodePoint-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}.png",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+        ))
+    };
+    SAVING.store(true, Ordering::Release);
+    std::thread::spawn(move || {
+        let result = if folder.is_empty() {
+            image.save(&path)
+        } else {
+            image.png().and_then(|bytes| {
+                use std::io::Write;
+                std::fs::File::create_new(&path)
+                    .and_then(|mut f| f.write_all(&bytes))
+                    .map_err(|e| e.to_string())
+            })
+        };
+        SAVING.store(false, Ordering::Release);
+        crate::post(&worker, crate::Event::Saved(result.map(|_| path)));
+    });
+}
+
 pub unsafe fn start() {
     if SNIP.with_borrow(|s| s.is_some()) {
         return;
@@ -1211,6 +1487,9 @@ pub unsafe fn start() {
         hover: None,
         show_hint: false,
         styles_open: false,
+        scroll: None,
+        auto_ocr: None,
+        cursor: None,
         layout: None,
         icons: font(16, 400, GLYPHS, 96),
         font: font(13, 500, w!("Microsoft YaHei UI"), 96),
@@ -1451,10 +1730,21 @@ unsafe fn action(hwnd: HWND, button: i32) {
         }
         crate::cancel_ocr();
         InvalidateRect(hwnd, null(), 0);
+        if button == 7 {
+            finish_auto_ocr();
+        }
         return;
     }
     if button == 5 {
         DestroyWindow(hwnd);
+        return;
+    }
+    if button == scroll::START {
+        scroll::begin(hwnd);
+        return;
+    }
+    if button == COPY_OCR {
+        crate::request_ocr(crate::OcrDestination::Copy);
         return;
     }
     if button == TEXT_TRANSLATION {
@@ -1495,11 +1785,25 @@ unsafe fn action(hwnd: HWND, button: i32) {
     }
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg != WM_DESTROY
+        && SNIP.with(|s| {
+            s.try_borrow()
+                .ok()
+                .is_some_and(|s| s.as_ref().is_some_and(|s| s.scroll.is_some()))
+        })
+    {
+        return scroll::handle(hwnd, msg, wp, lp);
+    }
     let (x, y) = point(lp);
     match msg {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
+            let mut dirty: RECT = zeroed();
+            GetUpdateRect(hwnd, &mut dirty, 0);
             paint(hwnd, |dc, _| {
+                let _clip = IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+                // paint() uses a memory DC. Limit the expensive dimming and
+                // desktop blit to the cursor area on magnifier-only updates.
                 SNIP.with_borrow(|s| {
                     if let Some(s) = s {
                         s.paint(dc)
@@ -1634,6 +1938,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let Some(s) = s.as_mut() else {
                     return;
                 };
+                let previous = s.cursor.replace((x, y));
+                if s.area.is_none() && matches!(s.drag, Drag::None) {
+                    for (px, py) in previous.into_iter().chain([(x, y)]) {
+                        InvalidateRect(hwnd, &rect(px - 151, py - 181, 302, 362), 0);
+                    }
+                    SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
+                    return;
+                }
                 let (x, y) = (x.clamp(0, s.image.w), y.clamp(0, s.image.h));
                 match s.drag {
                     Drag::Region(start) => s.area = Some(box_between(start, (x, y))),
@@ -1720,6 +2032,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_MBUTTONUP => {
+            action(hwnd, 1);
+            0
+        }
         WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {
             let completed = SNIP.with_borrow_mut(|s| {
                 s.as_mut()
@@ -1730,6 +2046,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             if let Some(id) = completed {
                 action(hwnd, id);
+            } else if msg == WM_LBUTTONUP {
+                finish_auto_ocr();
             }
             if IsWindow(hwnd) != 0 {
                 InvalidateRect(hwnd, null(), 0);
@@ -1790,6 +2108,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                     });
                 }
+                82 if !key_down(VK_CONTROL) => {
+                    SNIP.with_borrow_mut(|s| {
+                        if let Some(s) = s {
+                            if s.area.is_none() && matches!(s.drag, Drag::None) {
+                                s.area = LAST_REGION
+                                    .get()
+                                    .filter(|r| r.right <= s.image.w && r.bottom <= s.image.h);
+                            }
+                        }
+                    });
+                    finish_auto_ocr();
+                }
                 90 if key_down(VK_CONTROL) => action(hwnd, 0),
                 89 if key_down(VK_CONTROL) => SNIP.with_borrow_mut(|s| {
                     if let Some(s) = s {
@@ -1800,7 +2130,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }),
                 67 if key_down(VK_CONTROL) => action(hwnd, 4),
+                67 => {
+                    let hex = SNIP.with_borrow(|s| s.as_ref().and_then(Snip::color_at_cursor));
+                    if let Some(hex) = hex {
+                        if clipboard::put(crate::host(), &[Entry::text(&hex)], None) {
+                            DestroyWindow(hwnd);
+                        } else {
+                            crate::notify("剪贴板正忙，请重试。");
+                        }
+                    }
+                    return 0;
+                }
                 65 if key_down(VK_CONTROL) => action(hwnd, 7),
+                76 if key_down(VK_CONTROL) && lp & (1 << 30) == 0 => action(hwnd, scroll::START),
+                79 if key_down(VK_CONTROL) && lp & (1 << 30) == 0 => action(hwnd, COPY_OCR),
                 80 if key_down(VK_CONTROL) => action(hwnd, 1),
                 83 if key_down(VK_CONTROL) => action(hwnd, 3),
                 84 if key_down(VK_CONTROL) && lp & (1 << 30) == 0 => action(hwnd, TEXT_TRANSLATION),
@@ -1814,6 +2157,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_DESTROY => {
+            UnregisterHotKey(hwnd, 23);
+            KillTimer(hwnd, 23);
             SNIP.replace(None);
             crate::cancel_ocr();
             0
@@ -1821,6 +2166,65 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
+pub unsafe fn toggle_pins() {
+    let handles = PINS.with_borrow(|p| p.iter().map(|p| p.0).collect::<Vec<_>>());
+    let visible = handles.iter().any(|&h| IsWindowVisible(h) != 0);
+    for hwnd in handles {
+        ShowWindow(hwnd, if visible { SW_HIDE } else { SW_SHOWNOACTIVATE });
+    }
+}
+
+pub unsafe fn pin_clipboard() {
+    let Some(entry) = clipboard::capture(crate::host()) else {
+        crate::notify("剪贴板中没有可用的图片或文字。");
+        return;
+    };
+    if let Some(text) = entry.as_text() {
+        let content = wide(text.trim());
+        if content.len() > 12000 {
+            crate::notify("文字太长，请分段钉图。");
+            return;
+        }
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return;
+        }
+        let face = font(18, 400, w!("Microsoft YaHei UI"), 96);
+        let old = SelectObject(dc, face);
+        let flags = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+        let mut bounds = rect(0, 0, 540, 0);
+        DrawTextW(dc, content.as_ptr(), -1, &mut bounds, flags | DT_CALCRECT);
+        SelectObject(dc, old);
+        ReleaseDC(null_mut(), dc);
+        let (w, h) = (bounds.right.max(60) + 32, bounds.bottom + 32);
+        let result = if w > 4096 || h > 8192 {
+            None
+        } else {
+            render(w, h, |dc| {
+                fill(dc, rect(0, 0, w, h), WHITE);
+                label(
+                    dc,
+                    rect(16, 16, w - 32, h - 32),
+                    text.trim(),
+                    face,
+                    INK,
+                    flags,
+                );
+            })
+        };
+        DeleteObject(face);
+        if let Some(image) = result {
+            pin(image);
+        } else {
+            crate::notify("文字过长或无法生成贴图，请分段钉图。");
+        }
+    } else if let Some(image) = Picture::from_entry(&entry) {
+        pin(image);
+    } else {
+        crate::notify("请复制图片或文字后再钉图。");
+    }
+}
+
 unsafe fn pin(picture: Picture) {
     let area = work_area();
     let scale = (580.0 / picture.w as f64)

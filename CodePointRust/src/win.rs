@@ -144,6 +144,12 @@ pub unsafe fn file_dialog(owner: HWND, save: bool, png: bool) -> Option<PathBuf>
     let mut args: OPENFILENAMEW = zeroed();
     args.lStructSize = size_of::<OPENFILENAMEW>() as u32;
     args.hwndOwner = owner;
+    let directory = crate::with_settings(|s| s.text("screenshot_directory").trim().to_owned())
+        .unwrap_or_default();
+    let initial = wide(&directory);
+    if png && save && !directory.is_empty() {
+        args.lpstrInitialDir = initial.as_ptr();
+    }
     args.lpstrFile = name.as_mut_ptr();
     args.nMaxFile = name.len() as u32;
     let filter = if png {

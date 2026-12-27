@@ -121,6 +121,48 @@ fn receive(
     headers: &str,
     body: Option<&[u8]>,
     timeout: i32,
+    on_bytes: impl FnMut(bool, &[u8]) -> Result<bool, String>,
+) -> Result<(), String> {
+    receive_inner(url, headers, body, timeout, false, on_bytes)
+}
+
+pub(crate) fn release_binary(
+    url: Url,
+    mut progress: impl FnMut(usize) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    if !crate::update::allowed_asset(&url) {
+        return Err("更新地址不匹配".into());
+    }
+    let manifest = url.path().ends_with(".json");
+    let mut result = Vec::new();
+    let start = std::time::Instant::now();
+    receive_inner(
+        url,
+        "Accept: application/octet-stream\r\n",
+        None,
+        if manifest { 6000 } else { 15000 },
+        true,
+        |_, bytes| {
+            if start.elapsed().as_secs() > (if manifest { 15 } else { 180 }) {
+                return Err("下载更新超时".into());
+            }
+            if manifest && result.len() + bytes.len() > 32768 {
+                return Err("更新清单过大".into());
+            }
+            result.extend_from_slice(bytes);
+            progress(result.len())?;
+            Ok(true)
+        },
+    )?;
+    Ok(result)
+}
+
+fn receive_inner(
+    url: Url,
+    headers: &str,
+    body: Option<&[u8]>,
+    timeout: i32,
+    release: bool,
     mut on_bytes: impl FnMut(bool, &[u8]) -> Result<bool, String>,
 ) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https")
@@ -164,12 +206,14 @@ fn receive(
             },
         ))?;
         let disable = WINHTTP_DISABLE_REDIRECTS;
-        if WinHttpSetOption(
-            operation.0,
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            (&disable as *const u32).cast(),
-            4,
-        ) == 0
+        // Only the public release asset GET may follow GitHub's CDN redirect.
+        if !release
+            && WinHttpSetOption(
+                operation.0,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                (&disable as *const u32).cast(),
+                4,
+            ) == 0
         {
             return Err("无法初始化 HTTP 请求".into());
         }
@@ -250,7 +294,7 @@ fn receive(
             }
             remaining = remaining.saturating_sub(count);
             total += count as usize;
-            if total > 2 * 1024 * 1024 {
+            if total > (if release { 96 } else { 2 }) * 1024 * 1024 {
                 return Err("服务响应过长".into());
             }
             if !on_bytes(is_event_stream, &chunk[..count as usize])? {

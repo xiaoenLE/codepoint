@@ -92,6 +92,16 @@ const GENERAL: &[Field] = &[
     Field("clipboard_history_hotkey", "剪贴板历史", Kind::Hotkey),
     Field("screenshot_hotkey", "截图快捷键", Kind::Hotkey),
     Field("translation_hotkey", "划词翻译", Kind::Hotkey),
+    Field("pin_hotkey", "剪贴板贴图", Kind::Hotkey),
+    Field("pins_toggle_hotkey", "显示或隐藏贴图", Kind::Hotkey),
+    Field("ocr_hotkey", "框选识字", Kind::Hotkey),
+    Field("copy_ocr_hotkey", "框选复制文字", Kind::Hotkey),
+    Field("save_screen_hotkey", "保存当前屏幕", Kind::Hotkey),
+    Field(
+        "capture_keys_enabled",
+        "启用快存、贴图与识字热键",
+        Kind::Check,
+    ),
     Field("clipboard_history_enabled", "记录剪贴板历史", Kind::Check),
     Field("enable_clipboard_replace", "粘贴时净化标点", Kind::Check),
     Field("screenshot_hotkey_enabled", "启用截图快捷键", Kind::Check),
@@ -131,9 +141,19 @@ const SERVICE: &[Field] = &[
         "截图识别引擎",
         Kind::Enum(OCR_LABELS, OCR_VALUES),
     ),
+    #[cfg(rapidocr_bundle)]
+    Field(
+        "ocr_memory_mode",
+        "模型内存",
+        Kind::Enum(
+            &["智能模式（5 / 15 秒）", "节省内存（立即释放）", "性能优先（30 秒）"],
+            &["smart", "release", "performance"],
+        ),
+    ),
     Field("ocr_space_api_key", "OCR.Space Key", Kind::Password),
     Field("baidu_appid", "百度 APP ID", Kind::Text),
     Field("baidu_secret_key", "百度密钥", Kind::Password),
+    Field("screenshot_directory", "截图保存目录", Kind::Text),
 ];
 const AI_SETTINGS: &[Field] = &[
     Field("ai_provider", "AI 服务", Kind::Preset),
@@ -376,6 +396,9 @@ impl Dashboard {
             self.row_height_images = 0;
         }
         for field in fields(self.page, self.more) {
+            if field.0 == "ocr_memory_mode" && self.settings.text("ocr_engine") != "rapidocr" {
+                continue;
+            }
             if field.0 == "ocr_space_api_key" && self.settings.text("ocr_engine") != "ocr_space" {
                 continue;
             }
@@ -719,7 +742,8 @@ impl Dashboard {
     }
     fn preference_split(&self) -> Option<usize> {
         match self.page {
-            Page::General | Page::Completion => Some(4),
+            Page::General => Some(10),
+            Page::Completion => Some(4),
             Page::Translate => Some(translate::ENGINES.len()),
             Page::Ai => Some((self.controls.len() + 1) / 2),
             _ => None,
@@ -729,12 +753,23 @@ impl Dashboard {
         let total = width - NAV - 55;
         (NAV + 27, (total - 14) / 2)
     }
+    fn preference_step(&self) -> i32 {
+        if self.page == Page::General {
+            43
+        } else {
+            48
+        }
+    }
     fn preference_rect(&self, width: i32, index: usize, split: usize) -> (i32, i32, i32) {
         let (x, span) = self.preference_body(width);
         if index < split {
-            (x, 143 + index as i32 * 48, span)
+            (x, 143 + index as i32 * self.preference_step(), span)
         } else {
-            (x + span + 14, 143 + (index - split) as i32 * 48, span)
+            (
+                x + span + 14,
+                143 + (index - split) as i32 * self.preference_step(),
+                span,
+            )
         }
     }
     fn shortcut_footer(&self, width: i32, height: i32, index: usize) -> (i32, i32, i32) {
@@ -1307,8 +1342,8 @@ unsafe fn paint_dashboard(d: &mut Dashboard, dc: HDC, r: RECT) {
             round(dc, d.r(x, 113, span, 427), WHITE, LINE, d.d(18));
             for (i,(heading,body)) in [
                 ("剪贴板历史","按热键打开列表。搜索后按 Enter 或双击粘贴，图片和文件也可回贴。"),
-                ("截图与钉图","拖动框选，双击截全屏。使用移动工具调整标注位置，双击文字可以编辑。按 Ctrl+Z 撤销。多张钉图可同时置顶。"),
-                ("识字与翻译","在「截图与翻译」里选择 OCR 引擎。选择 OCR.Space 后，点击识字会上传所框选的截图。"),
+                ("截图与钉图","框选后 Ctrl+L 滚动拼接，Ctrl+P 钉图，Ctrl+S 保存。贴图滚轮缩放，双击恢复原大小。"),
+                ("识字与翻译","Ctrl+O 复制文字，Ctrl+T 文本翻译。选用 OCR.Space 时识字会上传选区。"),
                 ("快捷输入与 AI 补全","补全完成后按 Tab 插入，按 Esc 关闭。两种补全共用外观和插入方式。"),
                 ("配置文件","导入后先预览规则数量。导出的 JSON 不含服务密钥。")
             ].iter().enumerate(){
@@ -1353,7 +1388,7 @@ unsafe fn paint_dashboard(d: &mut Dashboard, dc: HDC, r: RECT) {
                     let gx = x + (side as i32) * (group + 14);
                     round(
                         dc,
-                        d.r(gx, 106, group, 49 + count as i32 * 48),
+                        d.r(gx, 106, group, 49 + count as i32 * d.preference_step()),
                         WHITE,
                         LINE,
                         d.d(15),
@@ -1581,11 +1616,11 @@ unsafe fn paint_dashboard(d: &mut Dashboard, dc: HDC, r: RECT) {
             }
             if d.page == Page::General {
                 if let Some(conflicts) = crate::conflict_text() {
-                    let banner = d.r(x, 520, span, 51);
+                    let banner = d.r(x, 588, span, 31);
                     round(dc, banner, rgb(255, 243, 222), rgb(243, 222, 181), d.d(12));
                     label(
                         dc,
-                        d.r(x + 13, 522, span - 25, 45),
+                        d.r(x + 13, 588, span - 25, 31),
                         &format!("快捷键被占用 · {conflicts}。退出仍在运行的旧版，或重新录制。"),
                         d.fonts.small,
                         rgb(119, 76, 19),

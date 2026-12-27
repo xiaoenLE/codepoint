@@ -1,4 +1,4 @@
-# 码点助手 2.0 Rust 版
+# 码点助手 2.1 Rust 版
 
 独立 Rust 项目，不依赖 1.x Python 代码。原 `native/translation.rs` 已内联为 `src/panel.rs`，图标与安装包脚本位于 `build/`，构建脚本位于 `tools/`。
 
@@ -13,6 +13,26 @@ Windows 10 / 11 x64 原生桌面应用。运行时使用 Win32、WinHTTP 和 Win
 ```
 
 本机的 2.0 工具链、缓存和构建目录位于 D:\CodePointBuild。其他机器可传入 -BuildRoot 指定目录，并通过 PATH 使用已安装的 Cargo。-PortableOnly 只构建单文件便携版。安装包和便携版都输出到 dist，文件名包含版本号。
+
+增加 `-Lite` 可生成不含 RapidOCR 模型的轻量版。两个版本共享安装位置，更新根据当前运行版本选择对应包。
+
+## 2.1.1
+
+完整版在「截图与翻译」选择 RapidOCR 后可调整「模型内存」。配置项 `ocr_memory_mode` 支持 `smart`（默认，首次空闲 5 秒，连续使用时 15 秒）、`release`（立即释放）和 `performance`（空闲 30 秒）。只在首次请求时启动识别进程。连续请求复用模型，每张图片重新识别。长图分段不增加连续使用次数。进程空闲时每 250 毫秒检查内存压力和剩余时间，单段识别保留 60 秒超时保护。
+
+在本目录运行完整的进程测试前，先构建完整版并设置构建脚本使用的 `CODEPOINT_RAPIDOCR_BUNDLE`。将 `CODEPOINT_TEST_EXE` 指向完整版 EXE，`CODEPOINT_TEST_IMAGE` 指向一张有文字的 PNG。执行 `cargo test --release --locked actual_worker_lifetime_and_recovery -- --ignored --nocapture --test-threads=1`。测试需约一分钟，包含进程复用、实际退出计时、模拟内存压力、异常退出恢复和切换引擎。
+
+## 2.1.0
+
+截图、钉图、长截图和识字的操作见[快捷键说明](../README.md#截图快捷键与升级)。新配置默认使用 F1。完整版使用本地 PP-OCRv6 Tiny，原有配置保留已选 OCR 引擎。
+
+「使用帮助」手动检查时先显示连接进度，自动检查在后台运行。优先读取 GitHub releases.atom，失败后通过 gh-proxy.com 查询。安装附件按 GitHub、gh-proxy.com、ghproxy.net 的顺序尝试。如果查版本时直连已经失败，则跳过直连下载。通过 GitHub 直连获取的 SHA-256 可用于校验镜像附件。直连不可用时，客户端验证签名清单，核对版本和附件名，再按 SHA-256 核对文件。清单或附件验证失败不会安装。安装版通过同目录的 CodePoint.exe 与 unins000.exe 识别，便携版按原路径替换。更新程序先等待主进程退出，更新失败时尝试还原旧的可执行文件。
+
+### 构建可通过镜像更新的版本
+
+在持有签名密钥的 Windows 账户下执行 `.\tools\build_release.ps1`，依次构建两个版本的安装包、便携版和签名清单。脚本只在本地生成文件。发布标签必须是 `v主.次.补丁`。每个 Release 除四个 exe 外，还需附上 `CodePoint-<版本>-update.json`。重新构建任何一个附件都要重新生成清单。可通过 `cargo test --release update::manifest:: -- --ignored` 校验签名、四个文件及防篡改处理。
+
+客户端内置 `build/update-public.txt` 的公钥。签名私钥存放在构建账户的 `%LOCALAPPDATA%\CodePointBuild\update-signing-key.dpapi`，受 Windows 当前用户保护，禁止提交或分发。请妥善保留该构建账户和密钥。换机器仅复制这个加密文件可能无法解密。仅在新项目首次建立独立信任根时使用 `sign_updates.ps1 -Initialize`。现有公钥或私钥存在时脚本会拒绝覆盖。
 
 ## 使用与配置
 

@@ -45,12 +45,16 @@ impl Settings {
                 .expect("embedded defaults"),
             path,
         };
+        #[cfg(rapidocr_bundle)]
+        settings.set("ocr_engine", "rapidocr");
         let source = if custom || settings.path.exists() {
             settings.path.as_path()
         } else {
             legacy.as_path()
         };
         if let Ok(mut imported) = Self::read(source) {
+            // Older profiles can already use F3/F4 inside their editor.
+            settings.set("capture_keys_enabled", false);
             settings.merge(&mut imported);
         }
         settings
@@ -160,6 +164,7 @@ impl Settings {
             data.as_object_mut().unwrap().remove(key);
         }
         if export.is_some() {
+            data.as_object_mut().unwrap().remove("screenshot_directory");
             data = json!({"format":"codepoint-settings","version":1,"app":"码点助手","app_version":env!("CARGO_PKG_VERSION"),"settings":data});
         }
         let destination = export.unwrap_or(&self.path);
@@ -235,6 +240,45 @@ fn dpapi(input: &[u8], protect: bool) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_defaults_and_legacy_shortcuts() {
+        let path =
+            std::env::temp_dir().join(format!("CodePoint-capture-{}.json", std::process::id()));
+        let fresh = Settings::load(Some(path.clone()));
+        assert_eq!(fresh.text("screenshot_hotkey"), "F1");
+        assert_eq!(
+            fresh.text("ocr_engine"),
+            if cfg!(rapidocr_bundle) {
+                "rapidocr"
+            } else {
+                "windows"
+            }
+        );
+        let keys = crate::hotkey_specs(&fresh).unwrap();
+        assert!((6..=10).all(|id| keys.iter().any(|k| k.0 == id)));
+        fs::write(
+            &path,
+            r#"{"screenshot_hotkey":"Ctrl+Alt+S","ocr_engine":"windows"}"#,
+        )
+        .unwrap();
+        let migrated = Settings::load(Some(path.clone()));
+        assert_eq!(migrated.text("screenshot_hotkey"), "Ctrl+Alt+S");
+        assert_eq!(migrated.text("ocr_engine"), "windows");
+        assert_eq!(fresh.text("ocr_memory_mode"), "smart");
+        assert_eq!(migrated.text("ocr_memory_mode"), "smart");
+        let mut saved = migrated.clone();
+        for mode in ["release", "performance", "smart"] {
+            saved.set("ocr_memory_mode", mode);
+            saved.save(None).unwrap();
+            assert_eq!(Settings::load(Some(path.clone())).text("ocr_memory_mode"), mode);
+        }
+        assert!(crate::hotkey_specs(&migrated)
+            .unwrap()
+            .iter()
+            .all(|k| k.0 < 6));
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn reads_old_export_and_excludes_secrets() {

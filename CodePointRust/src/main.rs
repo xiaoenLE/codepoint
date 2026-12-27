@@ -56,15 +56,21 @@ const WAKE: u32 = WM_APP + 1;
 const RESTORE: u32 = WM_APP + 2;
 const TRAY: u32 = WM_APP + 3;
 const DISMISS_AI: u32 = WM_APP + 4;
-const HOTKEYS: [(i32, &str, &str); 5] = [
+const HOTKEYS: [(i32, &str, &str); 10] = [
     (1, "toggle_hotkey", ""),
     (2, "clipboard_history_hotkey", "clipboard_history_enabled"),
     (3, "screenshot_hotkey", "screenshot_hotkey_enabled"),
     (4, "translation_hotkey", "translation_hotkey_enabled"),
     (5, "ai_hotkey", "ai_enabled"),
+    (6, "pin_hotkey", "capture_keys_enabled"),
+    (7, "pins_toggle_hotkey", "capture_keys_enabled"),
+    (8, "ocr_hotkey", "capture_keys_enabled"),
+    (9, "copy_ocr_hotkey", "capture_keys_enabled"),
+    (10, "save_screen_hotkey", "capture_keys_enabled"),
 ];
 static SELECTING: AtomicBool = AtomicBool::new(false);
 static OCR_RUNNING: AtomicBool = AtomicBool::new(false);
+static OCR_CANCELLED: AtomicBool = AtomicBool::new(false);
 
 enum Event {
     Selection(Focus, Result<String, clipboard::CopyError>),
@@ -76,7 +82,9 @@ enum Event {
     Normalize(Focus),
     QuickHint,
     ConnectionTest(Result<String, String>),
-    Update(bool, Result<update::Latest, String>),
+    Update(Arc<update::Task>, Result<update::Latest, String>),
+    Install(Arc<update::Task>, Result<(), String>),
+    Saved(Result<PathBuf, String>),
     InsertionFailed,
     PasteFailed(clipboard::PasteError),
 }
@@ -178,9 +186,9 @@ unsafe fn tray(add: bool) {
     icon.uCallbackMessage = TRAY;
     icon.hIcon = LoadIconW(instance(), 1 as *const u16);
     icon.szTip = tooltip(if enabled {
-        "码点助手 2.0"
+        "码点助手 2.1"
     } else {
-        "码点助手 2.0（已暂停）"
+        "码点助手 2.1（已暂停）"
     });
     let ok = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &icon) != 0;
     update(|a| a.tray = ok);
@@ -195,6 +203,8 @@ unsafe fn tray_menu(hwnd: HWND) {
         (1, "打开码点助手"),
         (3, "剪贴板历史"),
         (4, "截图"),
+        (7, "贴出剪贴板内容"),
+        (8, "显示或隐藏全部贴图"),
         (5, "文本翻译"),
         (2, if active { "暂停" } else { "恢复" }),
         (6, "退出"),
@@ -223,6 +233,8 @@ unsafe fn tray_menu(hwnd: HWND) {
         4 => screenshot::start(),
         5 => open_translation("", false, false, 0),
         6 => quit(),
+        7 => screenshot::pin_clipboard(),
+        8 => screenshot::toggle_pins(),
         _ => {}
     }
 }
@@ -420,6 +432,8 @@ fn apply_settings(new: Settings) -> Result<(), String> {
         {
             notify("开机启动设置写入失败，请检查账户权限。");
         }
+        #[cfg(rapidocr_bundle)]
+        rapidocr::configure(&new);
         let enables_history = new.on("clipboard_history_enabled");
         let enables_translation = new.on("translation_hotkey_enabled");
         let enabled = new.on("global_enabled");
@@ -600,9 +614,12 @@ pub fn check_update(manual: bool) {
     let Some(worker) = worker() else {
         return;
     };
+    let Some(task) = (unsafe { update::Task::begin(manual, false) }) else {
+        return;
+    };
     std::thread::spawn(move || {
-        let result = update::fetch();
-        post(&worker, Event::Update(manual, result));
+        let result = update::fetch(&task);
+        post(&worker, Event::Update(task, result));
     });
 }
 unsafe fn save_ignored_update(tag: &str) {
@@ -620,14 +637,14 @@ unsafe fn save_ignored_update(tag: &str) {
 unsafe fn handle_update(manual: bool, result: Result<update::Latest, String>) {
     match result {
         Ok(latest) if latest.newer => {
-            let ignored = with_settings(|s| s.text("ignored_update").trim().to_owned())
-                .unwrap_or_default();
+            let ignored =
+                with_settings(|s| s.text("ignored_update").trim().to_owned()).unwrap_or_default();
             let was_ignored = ignored == latest.tag;
             if !manual && was_ignored {
                 return;
             }
             let text = format!(
-                "发现新版本 {}（当前 {}）。\n\n是(Y)：打开发布页下载新版\n否(N)：忽略此版本，不再提示\n取消：稍后再说",
+                "发现新版本 {}（当前 {}）。请先保存工作，更新会关闭截图和钉图窗口。\n\n是(Y)：自动下载、校验、安装并重启\n否(N)：忽略此版本，不再提示\n取消：稍后再说",
                 latest.tag,
                 update::current()
             );
@@ -641,14 +658,15 @@ unsafe fn handle_update(manual: bool, result: Result<update::Latest, String>) {
                     if was_ignored {
                         save_ignored_update("");
                     }
-                    ShellExecuteW(
-                        host(),
-                        w!("open"),
-                        wide(&latest.url).as_ptr(),
-                        null(),
-                        null(),
-                        SW_SHOWNORMAL,
-                    );
+                    if let Some(worker) = worker() {
+                        let Some(task) = update::Task::begin(true, true) else {
+                            return;
+                        };
+                        std::thread::spawn(move || {
+                            let result = update::install(&latest, &task);
+                            post(&worker, Event::Install(task, result));
+                        });
+                    }
                 }
                 IDNO => save_ignored_update(&latest.tag),
                 _ => {}
@@ -657,8 +675,13 @@ unsafe fn handle_update(manual: bool, result: Result<update::Latest, String>) {
         Ok(latest) => {
             if manual {
                 let text = format!(
-                    "当前已是最新版本 {}（GitHub 最新发布 {}）。",
+                    "当前版本 {}，{}最新发布 {}。暂无可用更新。",
                     update::current(),
+                    if latest.mirror {
+                        "镜像显示的"
+                    } else {
+                        "GitHub "
+                    },
                     latest.tag
                 );
                 owner_box(
@@ -983,6 +1006,27 @@ extern "system" fn panel_event(
 enum OcrDestination {
     Overlay,
     Panel,
+    Read,
+    Copy,
+}
+
+unsafe fn deliver_ocr(destination: OcrDestination, text: &str) {
+    match destination {
+        OcrDestination::Panel => open_translation(text, true, true, 0),
+        OcrDestination::Read => open_translation(text, false, true, 0),
+        OcrDestination::Overlay => start_overlay_translation(text),
+        OcrDestination::Copy => {
+            let plain = text.replace("\r\n", "\n").replace('\n', "\r\n");
+            if copy_text(&plain) {
+                if let Some(window) = screenshot::window() {
+                    DestroyWindow(window);
+                }
+                notify("已复制识别文字。");
+            } else {
+                notify("剪贴板正在使用，请重试复制。");
+            }
+        }
+    }
 }
 
 unsafe fn request_ocr(destination: OcrDestination) {
@@ -999,10 +1043,7 @@ unsafe fn request_ocr(destination: OcrDestination) {
         return;
     }
     if let Some(text) = with_app(|app| app.overlay_text.clone()).filter(|text| !text.is_empty()) {
-        match destination {
-            OcrDestination::Panel => open_translation(&text, true, true, 0),
-            OcrDestination::Overlay => start_overlay_translation(&text),
-        }
+        deliver_ocr(destination, &text);
         return;
     }
     let Some(image) = screenshot::ocr_image() else {
@@ -1040,6 +1081,7 @@ unsafe fn request_ocr(destination: OcrDestination) {
     let generation = update(|a| {
         a.generation = a.generation.wrapping_add(1);
         a.overlay_pending = 0;
+        OCR_CANCELLED.store(false, Ordering::Release);
         a.ocr_destination = Some(destination);
         a.ocr_generation = a.ocr_generation.wrapping_add(1);
         a.ocr_generation
@@ -1055,7 +1097,7 @@ unsafe fn request_ocr(destination: OcrDestination) {
     }
     std::thread::spawn(move || {
         let result = match engine {
-            Engine::Windows => screenshot::recognize(image),
+            Engine::Windows => screenshot::recognize_bands(image, screenshot::recognize),
             #[cfg(rapidocr_bundle)]
             Engine::Rapid => rapidocr::recognize(image),
             Engine::Space(key) => ocr_space::recognize(image, &key),
@@ -1101,6 +1143,7 @@ fn start_overlay_translation(text: &str) {
     }
 }
 pub fn cancel_ocr() {
+    OCR_CANCELLED.store(true, Ordering::Release);
     update(|a| {
         a.ocr_generation = a.ocr_generation.wrapping_add(1);
         a.ocr_destination = None;
@@ -1288,10 +1331,7 @@ unsafe fn drain() {
                     Ok(ocr) => {
                         screenshot::set_layout(ocr.layout, ocr.lines);
                         update(|a| a.overlay_text = ocr.text.clone());
-                        match destination {
-                            OcrDestination::Panel => open_translation(&ocr.text, true, true, 0),
-                            OcrDestination::Overlay => start_overlay_translation(&ocr.text),
-                        }
+                        deliver_ocr(destination, &ocr.text);
                     }
                     Err(error) => notify(&error),
                 }
@@ -1358,7 +1398,21 @@ unsafe fn drain() {
             }
             Event::QuickHint => completion_card::refresh(),
             Event::ConnectionTest(result) => dashboard::connection_result(result),
-            Event::Update(manual, result) => handle_update(manual, result),
+            Event::Update(task, result) => {
+                if let Some(manual) = task.finish() {
+                    handle_update(manual, result);
+                }
+            }
+            Event::Saved(Ok(path)) => notify(&format!("截图已保存到 {}", path.display())),
+            Event::Saved(Err(e)) => notify(&format!("截图保存失败 · {e}")),
+            Event::Install(task, result) => {
+                if task.finish().is_some() {
+                    match result {
+                        Ok(()) => quit(),
+                        Err(e) => show_error(&format!("更新未安装，当前版本仍可使用。\n{e}")),
+                    }
+                }
+            }
         }
     }
 }
@@ -1441,6 +1495,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     3 => screenshot::start(),
                     4 => read_selection(target),
                     5 => ai(target),
+                    6 => screenshot::pin_clipboard(),
+                    7 => screenshot::toggle_pins(),
+                    8 => screenshot::start_for_ocr(OcrDestination::Read),
+                    9 => screenshot::start_for_ocr(OcrDestination::Copy),
+                    10 => screenshot::quick_save(),
                     _ => {}
                 }
             };
@@ -1512,6 +1571,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_DESTROY => {
             completion_card::hide();
+            #[cfg(rapidocr_bundle)]
+            rapidocr::shutdown();
             RemoveClipboardFormatListener(hwnd);
             if let Some(a) = APP.take() {
                 for (id, _, _) in a.saved {
@@ -1648,6 +1709,8 @@ unsafe fn run(args: &[String]) -> i32 {
                 .map(|x| settings.text(x.1).to_string())
         })
         .collect::<Vec<_>>();
+    #[cfg(rapidocr_bundle)]
+    rapidocr::configure(&settings);
     APP.replace(Some(App {
         hwnd,
         settings,

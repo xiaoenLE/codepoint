@@ -1,3 +1,6 @@
+#ifndef OutputPrefix
+#define OutputPrefix "CodePoint-" + AppVersion
+#endif
 [Setup]
 AppId=CodePointRust
 AppName=码点助手 Rust
@@ -14,7 +17,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\CodePoint.exe
 OutputDir=..\dist
-OutputBaseFilename=CodePoint-{#AppVersion}-Setup-x64
+OutputBaseFilename={#OutputPrefix}-Setup-x64
 Compression=lzma2
 SolidCompression=yes
 RestartApplications=no
