@@ -1,4 +1,6 @@
 mod scroll;
+mod text_layer;
+use text_layer::TextLayer;
 use crate::{
     clipboard::{self, Entry},
     win::*,
@@ -70,7 +72,7 @@ impl Picture {
         }
         Ok(data)
     }
-    pub(crate) fn ocr_png(mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
+    pub(crate) fn ocr_png(mut self, max_bytes: usize) -> Result<(Vec<u8>, i32, i32), String> {
         let mut max_side = self.w.max(self.h).min(1600);
         for _ in 0..6 {
             let longest = self.w.max(self.h);
@@ -86,7 +88,7 @@ impl Picture {
             }
             let png = self.png()?;
             if png.len() <= max_bytes {
-                return Ok(png);
+                return Ok((png, self.w, self.h));
             }
             max_side = (max_side * 3 / 4).max(1);
         }
@@ -254,7 +256,7 @@ unsafe fn render(w: i32, h: i32, draw: impl FnOnce(HDC)) -> Option<Picture> {
     DeleteDC(dc);
     output
 }
-unsafe fn shade(dc: HDC, width: i32, height: i32) {
+unsafe fn tint(dc: HDC, r: RECT, color: u32, alpha: u8) {
     let source = CreateCompatibleDC(dc);
     if source.is_null() {
         return;
@@ -262,13 +264,13 @@ unsafe fn shade(dc: HDC, width: i32, height: i32) {
     let pixel = CreateCompatibleBitmap(dc, 1, 1);
     if !pixel.is_null() {
         let prior = SelectObject(source, pixel);
-        SetPixelV(source, 0, 0, rgb(15, 24, 37));
+        SetPixelV(source, 0, 0, color);
         GdiAlphaBlend(
             dc,
-            0,
-            0,
-            width,
-            height,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
             source,
             0,
             0,
@@ -277,7 +279,7 @@ unsafe fn shade(dc: HDC, width: i32, height: i32) {
             BLENDFUNCTION {
                 BlendOp: 0,
                 BlendFlags: 0,
-                SourceConstantAlpha: 102,
+                SourceConstantAlpha: alpha,
                 AlphaFormat: 0,
             },
         );
@@ -473,17 +475,37 @@ pub fn recognize(image: Picture) -> Result<Ocr, String> {
         let to = |v: f32| (f64::from(v) / scale).round() as i32;
         for index in 0..lines.Size()? {
             let line = lines.GetAt(index)?;
-            output.push(line.Text()?.to_string());
             let words = line.Words()?;
+            let mut text = line.Text()?.to_string();
+            let mut join = Vec::new();
+            let mut next = 0;
             let (mut l, mut t, mut r, mut b) =
                 (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
             for word in 0..words.Size()? {
-                let rect = words.GetAt(word)?.BoundingRect()?;
+                let word = words.GetAt(word)?;
+                let rect = word.BoundingRect()?;
+                // Windows OCR often inserts a space between every Han character.
+                // Keep real column gaps and spaces around Latin text.
+                let token = word.Text()?.to_string();
+                let han = |c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{2ffff}');
+                if let Some(gap) = text[next..].find(&token) {
+                    if gap == 1 && text[next..].starts_with(' ')
+                        && text[..next].ends_with(han) && token.starts_with(han)
+                        && rect.X - r < rect.Height * 0.25
+                    {
+                        join.push(next);
+                    }
+                    next += gap + token.len();
+                }
                 l = l.min(rect.X);
                 t = t.min(rect.Y);
                 r = r.max(rect.X + rect.Width);
                 b = b.max(rect.Y + rect.Height);
             }
+            for index in join.into_iter().rev() {
+                text.remove(index);
+            }
+            output.push(text);
             if l < r && t < b {
                 heights.push(b - t);
                 union = Some(match union {
@@ -894,6 +916,7 @@ enum Drag {
     #[default]
     None,
     Region((i32, i32)),
+    SelectText,
     Draw,
     Move(usize, (i32, i32)),
     Toolbar(i32, i32),
@@ -922,6 +945,7 @@ struct Snip {
     show_hint: bool,
     styles_open: bool,
     layout: Option<(RECT, Layout, Vec<LineBox>)>,
+    text_layer: Option<TextLayer>,
     font: HFONT,
     icons: HFONT,
 }
@@ -937,6 +961,7 @@ impl Snip {
     fn choose_region(&mut self, full_screen: bool) {
         self.area = full_screen.then(|| self.image.area());
         self.layout = None;
+        self.text_layer = None;
         self.selected = None;
         self.drag = Drag::None;
         self.toolbar_at = None;
@@ -1083,7 +1108,7 @@ impl Snip {
         let bar = self.toolbar();
         round(dc, bar, WHITE, BAR_EDGE, 12);
         for (i, &(tool, _)) in TOOLS.iter().enumerate() {
-            let active = tool == self.tool;
+            let active = tool == self.tool && self.text_layer.is_none();
             let r = self.highlight(dc, Action::Tool(i), active);
             tool_icon(dc, r, tool, if active { BLUE } else { INK });
         }
@@ -1104,8 +1129,9 @@ impl Snip {
         }
         let commands = self.tool_rect(Action::Run(6));
         fill(dc, rect(commands.left - 4, bar.top + 12, 1, 20), BAR_EDGE);
+        let active = if self.text_layer.is_some() || copying_ocr() { COPY_OCR } else { 4 };
         for (id, _, icon) in COMMANDS {
-            let r = self.highlight(dc, Action::Run(id), id == 4);
+            let r = self.highlight(dc, Action::Run(id), id == active);
             if icon.is_empty() {
                 capture_icon(dc, r, id);
             } else {
@@ -1146,6 +1172,7 @@ impl Snip {
         if let Some(action) = self.hover.filter(|_| self.show_hint) {
             let title = match action {
                 Action::Tool(i) => TOOLS[i].1,
+                Action::Run(COPY_OCR) if self.text_layer.is_some() => "复制全文  Ctrl+O",
                 Action::Run(2) if self.marks.iter().any(|m| m.overlay) => "撤销贴图",
                 Action::Run(id @ (2 | TEXT_TRANSLATION | COPY_OCR))
                     if crate::with_app(|a| {
@@ -1217,7 +1244,7 @@ impl Snip {
 
     unsafe fn paint(&self, dc: HDC) {
         self.image.draw(dc, self.image.area(), self.image.area());
-        shade(dc, self.image.w, self.image.h);
+        tint(dc, self.image.area(), rgb(15, 24, 37), 102);
         if let Some(r) = self.area {
             if r.right > r.left && r.bottom > r.top {
                 self.image.draw(dc, r, r);
@@ -1225,7 +1252,12 @@ impl Snip {
             let save = SaveDC(dc);
             IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
             for m in &self.marks {
-                m.draw(dc, &self.image);
+                if !m.overlay || self.text_layer.is_none() {
+                    m.draw(dc, &self.image);
+                }
+            }
+            if let Some(layer) = &self.text_layer {
+                layer.paint(dc, r.left, r.top);
             }
             if let Some(index) = self.selected {
                 if let Some(m) = self.marks.get(index) {
@@ -1250,19 +1282,21 @@ impl Snip {
             for ((x, y), _) in handles(r) {
                 round(dc, rect(x - 4, y - 4, 8, 8), WHITE, HANDLE, 8);
             }
-            let size = format!("{} × {}", r.right - r.left, r.bottom - r.top);
-            let size_w = size.chars().count() as i32 * 7 + 16;
-            let size_x = r.left.clamp(0, (self.image.w - size_w).max(0));
-            let size_box = rect(size_x, (r.top - 27).max(2), size_w, 21);
-            round(dc, size_box, NAVY, NAVY, 6);
-            label(
-                dc,
-                size_box,
-                &size,
-                self.font,
-                WHITE,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
+            if self.text_layer.is_none() && !copying_ocr() {
+                let size = format!("{} × {}", r.right - r.left, r.bottom - r.top);
+                let size_w = size.chars().count() as i32 * 7 + 16;
+                let size_x = r.left.clamp(0, (self.image.w - size_w).max(0));
+                let size_box = rect(size_x, (r.top - 27).max(2), size_w, 21);
+                round(dc, size_box, NAVY, NAVY, 6);
+                label(
+                    dc,
+                    size_box,
+                    &size,
+                    self.font,
+                    WHITE,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
             if !matches!(self.drag, Drag::Region(_) | Drag::Resize { .. }) {
                 self.paint_toolbar(dc);
             }
@@ -1345,7 +1379,7 @@ impl Snip {
             for mark in self
                 .marks
                 .iter()
-                .filter(|mark| include_overlay || !mark.overlay)
+                .filter(|mark| !mark.overlay || (include_overlay && self.text_layer.is_none()))
             {
                 mark.draw(dc, &self.image);
             }
@@ -1491,6 +1525,7 @@ pub unsafe fn start() {
         auto_ocr: None,
         cursor: None,
         layout: None,
+        text_layer: None,
         icons: font(16, 400, GLYPHS, 96),
         font: font(13, 500, w!("Microsoft YaHei UI"), 96),
     }));
@@ -1504,10 +1539,35 @@ pub fn set_layout(layout: Option<Layout>, lines: Vec<LineBox>) {
     SNIP.with_borrow_mut(|s| {
         if let Some(scene) = s.as_mut() {
             let area = scene.area;
-            scene.layout = layout.and_then(|layout| area.map(|area| (area, layout, lines)));
+            scene.layout = area.map(|area| (area, layout.unwrap_or_default(), lines));
         }
     });
 }
+fn copying_ocr() -> bool {
+    crate::with_app(|a| a.ocr_destination == Some(crate::OcrDestination::Copy)).unwrap_or(false)
+}
+
+pub unsafe fn refresh() {
+    if let Some(hwnd) = window() {
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+pub unsafe fn enable_text_selection(text: &str) {
+    SNIP.with_borrow_mut(|state| {
+        let Some(scene) = state else { return };
+        let boxes = scene.layout.as_ref().map_or(&[][..], |(_, _, lines)| lines.as_slice());
+        scene.text_layer = Some(TextLayer::new(text, boxes, scene.font));
+        scene.selected = None;
+        scene.tool = Tool::Move;
+        scene.styles_open = false;
+        scene.show_hint = false;
+        scene.hover = None;
+    });
+    scroll::show_text_view();
+    refresh();
+}
+
 fn same_area(a: RECT, b: RECT) -> bool {
     a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
 }
@@ -1676,7 +1736,7 @@ pub unsafe fn apply_overlay(value: String) {
         };
         let count = marks.len();
         scene.marks.extend(marks);
-        if count > 0 {
+        if count > 0 && scene.text_layer.is_none() {
             scene.selected = Some(scene.marks.len() - 1);
         }
         Some(scene.hwnd)
@@ -1707,6 +1767,13 @@ fn selection(scene: &Snip, x: i32, y: i32) -> Option<usize> {
     })
 }
 unsafe fn action(hwnd: HWND, button: i32) {
+    if matches!(button, 0 | 2 | 6 | 7 | TEXT_TRANSLATION | scroll::START) {
+        SNIP.with_borrow_mut(|s| {
+            if let Some(s) = s {
+                s.text_layer = None;
+            }
+        });
+    }
     if button == 0 {
         SNIP.with_borrow_mut(|s| {
             if let Some(s) = s {
@@ -1784,7 +1851,34 @@ unsafe fn action(hwnd: HWND, button: i32) {
         _ => {}
     }
 }
+unsafe fn text_shortcut(hwnd: HWND, key: u16) -> bool {
+    // Read Ctrl as it was when WM_KEYDOWN was queued, even on a fast key release.
+    if !matches!(key, 65 | 67) || (GetKeyState(VK_CONTROL as i32) >= 0 && !key_down(VK_CONTROL)) {
+        return false;
+    }
+    let mut value = None;
+    let handled = SNIP.with_borrow_mut(|s| {
+        let layer = s.as_mut()?.text_layer.as_mut()?;
+        if key == 65 {
+            layer.select_all();
+        } else {
+            value = Some(layer.copy_value().to_owned());
+        }
+        Some(())
+    });
+    if let Some(value) = value {
+        crate::copy_ocr_text(&value);
+    }
+    if handled.is_some() {
+        InvalidateRect(hwnd, null(), 0);
+    }
+    handled.is_some() || copying_ocr()
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_KEYDOWN && text_shortcut(hwnd, wp as u16) {
+        return 0;
+    }
     if msg != WM_DESTROY
         && SNIP.with(|s| {
             s.try_borrow()
@@ -1824,6 +1918,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if s.in_toolbar(x, y) {
                     match s.action_at(x, y) {
                         Some(Action::Tool(i)) => {
+                            s.text_layer = None;
                             let tool = TOOLS[i].0;
                             s.styles_open = match tool {
                                 Tool::Move | Tool::Mosaic => false,
@@ -1862,9 +1957,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     return;
                 }
                 if let Some(r) = s.area {
+                    // Text close to the crop edge takes priority over resize handles.
+                    if contains(r, x, y) && s.text_layer.as_mut().is_some_and(|layer| {
+                        layer.start(x - r.left, y - r.top)
+                    }) {
+                        s.drag = Drag::SelectText;
+                        return;
+                    }
                     if let Some(side) = handle_at(r, x, y) {
                         crate::cancel_ocr();
                         s.layout = None;
+                        s.text_layer = None;
                         s.drag = Drag::Resize { side, original: r };
                         return;
                     }
@@ -1874,6 +1977,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     s.choose_region(false);
                     s.area = Some(rect(x, y, 0, 0));
                     s.drag = Drag::Region((x, y));
+                } else if s.text_layer.is_some() {
+                    return;
                 } else if s.tool == Tool::Move {
                     s.selected = selection(s, x, y);
                     if let Some(i) = s.selected {
@@ -1948,6 +2053,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 let (x, y) = (x.clamp(0, s.image.w), y.clamp(0, s.image.h));
                 match s.drag {
+                    Drag::SelectText => {
+                        SetCursor(LoadCursorW(null_mut(), IDC_IBEAM));
+                        if let (Some(layer), Some(r)) = (&mut s.text_layer, s.area) {
+                            layer.extend(x - r.left, y - r.top);
+                        }
+                    }
                     Drag::Region(start) => s.area = Some(box_between(start, (x, y))),
                     Drag::Move(i, old) => {
                         if let Some(m) = s.marks.get_mut(i) {
@@ -1979,6 +2090,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             IDC_SIZEALL
                         } else if action.is_some() {
                             IDC_HAND
+                        } else if s.area.is_some_and(|r| contains(r, x, y)
+                            && s.text_layer.as_ref().is_some_and(|l| l.hit(x - r.left, y - r.top))) {
+                            IDC_IBEAM
                         } else {
                             match s.area.and_then(|r| handle_at(r, x, y)) {
                                 Some((0, _)) => IDC_SIZENS,
@@ -2037,14 +2151,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let mut selected_text = None;
             let completed = SNIP.with_borrow_mut(|s| {
-                s.as_mut()
-                    .and_then(|s| s.finish_drag((x, y), msg != WM_LBUTTONUP))
+                let scene = s.as_mut()?;
+                if matches!(scene.drag, Drag::SelectText) {
+                    if let (Some(layer), Some(r)) = (&mut scene.text_layer, scene.area) {
+                        selected_text = layer.finish(x - r.left, y - r.top, msg != WM_LBUTTONUP);
+                    }
+                }
+                scene.finish_drag((x, y), msg != WM_LBUTTONUP)
             });
             if msg != WM_CAPTURECHANGED && GetCapture() == hwnd {
                 ReleaseCapture();
             }
-            if let Some(id) = completed {
+            if let Some(value) = selected_text {
+                crate::copy_ocr_text(&value);
+            } else if let Some(id) = completed {
                 action(hwnd, id);
             } else if msg == WM_LBUTTONUP {
                 finish_auto_ocr();
@@ -2062,6 +2184,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             if GetCapture() == hwnd {
                 ReleaseCapture();
+            }
+            if let Some(value) = SNIP.with_borrow_mut(|s| {
+                let s = s.as_mut()?;
+                let r = s.area?;
+                if !contains(r, x, y) || s.in_toolbar(x, y) {
+                    return None;
+                }
+                Some(s.text_layer.as_mut()?.select_line(x - r.left, y - r.top))
+            }) {
+                if let Some(value) = value {
+                    crate::copy_ocr_text(&value);
+                }
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
             }
             let existing = SNIP.with_borrow(|s| {
                 let s = s.as_ref()?;
@@ -2093,7 +2229,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_KEYDOWN => {
             match wp as u16 {
                 VK_ESCAPE => {
-                    DestroyWindow(hwnd);
+                    if SNIP.with_borrow_mut(|s| s.as_mut().and_then(|s| s.text_layer.take()).is_some()) {
+                        if GetCapture() == hwnd {
+                            ReleaseCapture();
+                        }
+                    } else {
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
                 }
                 VK_RETURN => {
                     action(hwnd, 4);
@@ -2124,6 +2267,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 89 if key_down(VK_CONTROL) => SNIP.with_borrow_mut(|s| {
                     if let Some(s) = s {
                         if let Some(m) = s.redo.pop() {
+                            s.text_layer = None;
                             m.invalidate_ocr();
                             s.marks.push(m);
                         }

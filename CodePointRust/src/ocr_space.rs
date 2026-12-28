@@ -1,5 +1,5 @@
 use crate::{
-    screenshot::{Ocr, Picture},
+    screenshot::{LineBox, Ocr, Picture},
     translate::request_bytes,
 };
 use serde_json::Value;
@@ -25,7 +25,7 @@ fn multipart(png: &[u8]) -> Vec<u8> {
     for (field, value) in [
         ("OCREngine", "2"),
         ("language", "auto"),
-        ("isOverlayRequired", "false"),
+        ("isOverlayRequired", "true"),
     ] {
         body.extend_from_slice(
             format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n")
@@ -84,9 +84,66 @@ fn parse_text(response: &Value) -> Result<String, String> {
     Err("OCR.Space 识别失败，请检查 Key、剩余额度或缩小选区。".into())
 }
 
+// Never associate a cloud box with a different line of the copied text.
+// If the provider omits the overlay or changes reading order, keep full copy.
+fn line_boxes(response: &Value, text: &str, sx: f64, sy: f64) -> Vec<LineBox> {
+    let mut boxes = Vec::new();
+    let mut lines = text.lines();
+    for line in response["ParsedResults"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p["TextOverlay"]["Lines"].as_array().into_iter().flatten())
+    {
+        let Some(label) = line["LineText"].as_str() else {
+            return Vec::new();
+        };
+        let Some(value) = lines.find(|line| !line.trim().is_empty()) else {
+            return Vec::new();
+        };
+        if !label.split_whitespace().eq(value.split_whitespace()) {
+            return Vec::new();
+        }
+        let mut b = LineBox {
+            left: i32::MAX,
+            top: i32::MAX,
+            ..LineBox::default()
+        };
+        for word in line["Words"].as_array().into_iter().flatten() {
+            let (Some(x), Some(y), Some(w), Some(h)) = (
+                word["Left"].as_f64(),
+                word["Top"].as_f64(),
+                word["Width"].as_f64(),
+                word["Height"].as_f64(),
+            ) else {
+                continue;
+            };
+            if x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0 || x + w > 1601.0 || y + h > 1601.0 {
+                continue;
+            }
+            b.left = b.left.min((x * sx).round() as i32);
+            b.top = b.top.min((y * sy).round() as i32);
+            b.right = b.right.max(((x + w) * sx).round() as i32);
+            b.bottom = b.bottom.max(((y + h) * sy).round() as i32);
+        }
+        boxes.push(b);
+    }
+    let mut boxes = boxes.into_iter();
+    text.lines()
+        .map(|l| {
+            if l.trim().is_empty() {
+                LineBox::default()
+            } else {
+                boxes.next().unwrap_or_default()
+            }
+        })
+        .collect()
+}
+
 pub fn recognize(image: Picture, key: &str) -> Result<Ocr, String> {
     let key = api_key(key)?;
-    let png = image.ocr_png(MAX_IMAGE_BYTES)?;
+    let (width, height) = (image.w, image.h);
+    let (png, w, h) = image.ocr_png(MAX_IMAGE_BYTES)?;
     let body = multipart(&png);
     drop(png);
     let headers = format!(
@@ -95,9 +152,14 @@ pub fn recognize(image: Picture, key: &str) -> Result<Ocr, String> {
     let response = request_bytes(Url::parse(ENDPOINT).unwrap(), &headers, Some(&body), 15_000)
         .map_err(|error| format!("OCR.Space · {error}"))?;
     parse_text(&response).map(|text| Ocr {
+        lines: line_boxes(
+            &response,
+            &text,
+            width as f64 / w as f64,
+            height as f64 / h as f64,
+        ),
         text,
         layout: None,
-        lines: Vec::new(),
     })
 }
 
@@ -120,13 +182,29 @@ mod screenshot_tests {
             h: 768,
             pixels: pixels.into(),
         };
-        let png = large.ocr_png(MAX_IMAGE_BYTES).unwrap();
+        let (png, _, _) = large.ocr_png(MAX_IMAGE_BYTES).unwrap();
         assert!(png.len() <= MAX_IMAGE_BYTES);
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
         assert!(width < 1024);
         let body = multipart(&png);
         assert!(body.windows(png.len()).any(|part| part == png));
+    }
+
+    #[test]
+    fn overlay_positions_follow_resized_image_and_preserve_blank_lines() {
+        let data = json!({"ParsedResults":[{"TextOverlay":{"Lines":[
+            {"LineText":"设备 PLC", "Words":[
+                {"Left":3, "Top":20, "Width":24, "Height":13},
+                {"Left":34, "Top":22, "Width":20, "Height":10}
+            ]}
+        ]}}]});
+        let lines = line_boxes(&data, "\r\n设备 PLC", 2.0, 3.0);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].right, 0);
+        let b = lines[1];
+        assert_eq!((b.left, b.top, b.right, b.bottom), (6, 60, 108, 99));
+        assert!(line_boxes(&data, "不同内容", 1.0, 1.0).is_empty());
     }
 
     #[test]

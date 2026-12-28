@@ -551,7 +551,7 @@ pub unsafe fn escape(target: Focus) -> bool {
         if target.window == snip as usize
             || (!panel.is_null() && target.window == panel as usize)
         {
-            PostMessageW(snip, WM_CLOSE, 0, 0);
+            PostMessageW(snip, WM_KEYDOWN, VK_ESCAPE as usize, 0);
             return true;
         }
     }
@@ -1016,16 +1016,16 @@ unsafe fn deliver_ocr(destination: OcrDestination, text: &str) {
         OcrDestination::Read => open_translation(text, false, true, 0),
         OcrDestination::Overlay => start_overlay_translation(text),
         OcrDestination::Copy => {
-            let plain = text.replace("\r\n", "\n").replace('\n', "\r\n");
-            if copy_text(&plain) {
-                if let Some(window) = screenshot::window() {
-                    DestroyWindow(window);
-                }
-                notify("已复制识别文字。");
-            } else {
-                notify("剪贴板正在使用，请重试复制。");
-            }
+            screenshot::enable_text_selection(text);
+            copy_ocr_text(text);
         }
+    }
+}
+
+unsafe fn copy_ocr_text(text: &str) {
+    let plain = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    if !copy_text(&plain) {
+        notify("剪贴板正在使用，请重试复制。");
     }
 }
 
@@ -1087,7 +1087,9 @@ unsafe fn request_ocr(destination: OcrDestination) {
         a.ocr_generation
     })
     .unwrap_or(0);
-    unsafe {
+    if destination == OcrDestination::Copy {
+        screenshot::refresh();
+    } else {
         notify(match &engine {
             Engine::Windows => "Windows OCR 正在识别…",
             #[cfg(rapidocr_bundle)]
@@ -1333,7 +1335,10 @@ unsafe fn drain() {
                         update(|a| a.overlay_text = ocr.text.clone());
                         deliver_ocr(destination, &ocr.text);
                     }
-                    Err(error) => notify(&error),
+                    Err(error) => {
+                        screenshot::refresh();
+                        notify(&error);
+                    }
                 }
             }
             Event::AiDelta(generation, origin, value) => {

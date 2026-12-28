@@ -87,6 +87,8 @@ pub(super) struct Scroll {
     rows: Vec<u64>,
     paused: bool,
     status: &'static str,
+    panel: RECT,
+    offset: i32,
 }
 
 impl Scroll {
@@ -97,6 +99,8 @@ impl Scroll {
             rows: fingerprints(&frame),
             paused: false,
             status: "在选区内缓慢向下滚动",
+            panel: rect(0, 0, WIDTH, HEIGHT),
+            offset: 0,
         }
     }
 
@@ -200,7 +204,11 @@ impl Scroll {
         label(
             dc,
             rect(6, 165, 208, 33),
-            self.status,
+            if copying_ocr() {
+                "正在识别…"
+            } else {
+                self.status
+            },
             font,
             BLUE,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -273,7 +281,9 @@ pub(super) unsafe fn begin(hwnd: HWND) {
     };
     SNIP.with_borrow_mut(|state| {
         if let Some(scene) = state {
-            scene.scroll = Some(Scroll::new(area, first));
+            let mut scroll = Scroll::new(area, first);
+            scroll.panel = rect(x, y, WIDTH, HEIGHT);
+            scene.scroll = Some(scroll);
         }
     });
     SetWindowPos(
@@ -293,7 +303,131 @@ pub(super) unsafe fn begin(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
 }
 
+// Use the same paused capture window at native scale. No second window,
+// OCR run, or full-size copy of the stitched bitmap is needed.
+pub(super) unsafe fn show_text_view() {
+    let view = SNIP.with_borrow_mut(|s| {
+        let scene = s.as_mut()?;
+        let scroll = scene.scroll.as_mut()?;
+        scroll.offset = 0;
+        Some((scene.hwnd, scroll.area))
+    });
+    if let Some((hwnd, area)) = view {
+        place(hwnd, area);
+        foreground(hwnd);
+    }
+}
+
+unsafe fn text_view(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (x, y) = point(lp);
+    if (msg == WM_HOTKEY && wp == 23)
+        || (msg == WM_KEYDOWN && wp as u16 == VK_ESCAPE)
+        || msg == WM_RBUTTONUP
+    {
+        let panel = SNIP.with_borrow_mut(|s| {
+            let scene = s.as_mut()?;
+            scene.text_layer = None;
+            scene.drag = Drag::None;
+            Some(scene.scroll.as_ref()?.panel)
+        });
+        if GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+        if let Some(panel) = panel {
+            place(hwnd, panel);
+        }
+        InvalidateRect(hwnd, null(), 0);
+        return 0;
+    }
+    match msg {
+        WM_PAINT => paint(hwnd, |dc, _| {
+            SNIP.with_borrow(|s| {
+                let Some(scene) = s else { return };
+                let (Some(scroll), Some(layer)) = (&scene.scroll, &scene.text_layer) else {
+                    return;
+                };
+                let (w, h) = (scroll.width() as i32, scroll.height() as i32);
+                let visible = scroll.area.bottom - scroll.area.top;
+                StretchDIBits(
+                    dc,
+                    0,
+                    0,
+                    w,
+                    visible,
+                    0,
+                    h - scroll.offset - visible,
+                    w,
+                    visible,
+                    scroll.pixels.as_ptr().cast(),
+                    &bitmap_info(w, h),
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                layer.paint(dc, 0, -scroll.offset);
+            });
+        }),
+        WM_ERASEBKGND => return 1,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE | WM_MOUSEWHEEL
+        | WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let captured = GetCapture() == hwnd;
+            let mut take_capture = false;
+            let value = SNIP.with_borrow_mut(|s| {
+                let scene = s.as_mut()?;
+                let layer = scene.text_layer.as_mut()?;
+                let scroll = scene.scroll.as_mut()?;
+                let pos = y + scroll.offset;
+                match msg {
+                    WM_MOUSEWHEEL => {
+                        let max = scroll.height() as i32 - (scroll.area.bottom - scroll.area.top);
+                        scroll.offset = (scroll.offset - (wp >> 16) as i16 as i32).clamp(0, max);
+                    }
+                    WM_LBUTTONDOWN => {
+                        take_capture = layer.start(x, pos);
+                    }
+                    WM_MOUSEMOVE => {
+                        let cursor = if captured || layer.hit(x, pos) {
+                            IDC_IBEAM
+                        } else {
+                            IDC_ARROW
+                        };
+                        SetCursor(LoadCursorW(null_mut(), cursor));
+                        if captured {
+                            layer.extend(x, pos);
+                        }
+                    }
+                    WM_LBUTTONDBLCLK => return layer.select_line(x, pos),
+                    WM_LBUTTONUP if captured => return layer.finish(x, pos, false),
+                    WM_CANCELMODE | WM_CAPTURECHANGED => layer.cancel_drag(),
+                    _ => {}
+                }
+                None
+            });
+            if take_capture {
+                SetCapture(hwnd);
+            }
+            if captured && matches!(msg, WM_LBUTTONUP | WM_CANCELMODE) {
+                ReleaseCapture();
+            }
+            if let Some(value) = value {
+                crate::copy_ocr_text(&value);
+            }
+            if msg != WM_MOUSEMOVE || captured {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        WM_KEYDOWN if wp == 79 && key_down(VK_CONTROL) => action(hwnd, COPY_OCR),
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
 pub(super) unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if SNIP.with_borrow(|s| s.as_ref().is_some_and(|scene| scene.text_layer.is_some())) {
+        return text_view(hwnd, msg, wp, lp);
+    }
     match msg {
         WM_PAINT => paint(hwnd, |dc, _| {
             SNIP.with_borrow(|state| {

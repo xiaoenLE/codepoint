@@ -1,6 +1,6 @@
 # 码点助手（CodePoint）2.1
 
-Windows 10 / 11 x64 原生桌面应用，当前版本 **2.1.1**，源码位于 [`CodePointRust`](CodePointRust)（独立 Rust 项目；`rust-app` 为拆分前的历史源码）。
+Windows 10 / 11 x64 原生桌面应用，当前版本 **2.1.2**，源码位于 [`CodePointRust`](CodePointRust)（独立 Rust 项目；`rust-app` 为拆分前的历史源码）。
 桌面端使用 Rust、Win32 和 WinHTTP，**不需要 Python**。
 1.x（Python + tkinter）已归档，见 [README-1x.md](README-1x.md)。
 
@@ -55,7 +55,9 @@ Windows 10 / 11 x64 原生桌面应用，当前版本 **2.1.1**，源码位于 [
 | 框选后复制文字，打开文本翻译，钉图 | Ctrl+O，Ctrl+T，Ctrl+P 或鼠标中键 |
 | 框选后开始长截图 | Ctrl+L，鼠标移入选区后缓慢向下滚动 |
 
-长截图按画面重叠部分拼接。若预览提示未对齐，请往回滚一点。最好避开动画及大面积重复内容。支持暂停、保存、复制、钉图和识字。上限为 3 万像素高或 2400 万像素。超过 3000 像素高的本地图像按段识字。
+使用 Shift+F4 框选，或截图后点击「识别并复制文字」（Ctrl+O），识别成功会静默复制全文并保留截图。直接在图片上拖选文字，松开鼠标即复制，可跨行或反向选择。双击复制整行，Ctrl+A 全选文字，Ctrl+C 再次复制，Esc 退出划词。按 Enter 仍可复制图片。文字位置按识别行和字宽估算，未返回坐标时仍可复制全文。
+
+长截图按画面重叠部分拼接。若预览提示未对齐，请往回滚一点。最好避开动画及大面积重复内容。支持暂停、保存、复制、钉图和识字。点击「复制文字」后可在长图上滚动划词，右键或按 Esc 返回暂停的长截图面板。上限为 3 万像素高或 2400 万像素。超过 3000 像素高的本地图像按段识字。
 
 完整版在全新配置中默认选择 RapidOCR。轻量版文件名带 `-Lite`，不内置 RapidOCR 模型，可使用系统 Windows OCR。选择 OCR.Space 会上传选区，使用在线翻译会发送待翻译文字。
 
@@ -83,11 +85,11 @@ Windows 10 / 11 x64 原生桌面应用，当前版本 **2.1.1**，源码位于 [
 ### 2.4 命令行参数
 
 ```powershell
-.\CodePoint-2.1.1-Portable-x64.exe --minimized          # 启动后直接收进托盘
-.\CodePoint-2.1.1-Portable-x64.exe --autostart          # 开机自启（按配置决定是否隐藏）
-.\CodePoint-2.1.1-Portable-x64.exe --config D:\cfg      # 指定配置目录
-.\CodePoint-2.1.1-Portable-x64.exe --selftest           # 不挂钩子、不开界面，自检退出码 0 为通过
-.\CodePoint-2.1.1-Portable-x64.exe --preview            # 仅预览界面（不注册钩子/热键）
+.\CodePoint-2.1.2-Portable-x64.exe --minimized          # 启动后直接收进托盘
+.\CodePoint-2.1.2-Portable-x64.exe --autostart          # 开机自启（按配置决定是否隐藏）
+.\CodePoint-2.1.2-Portable-x64.exe --config D:\cfg      # 指定配置目录
+.\CodePoint-2.1.2-Portable-x64.exe --selftest           # 不挂钩子、不开界面，自检退出码 0 为通过
+.\CodePoint-2.1.2-Portable-x64.exe --preview            # 仅预览界面（不注册钩子/热键）
 ```
 
 ---
@@ -173,7 +175,7 @@ cargo test --release --locked --manifest-path CodePointRust/Cargo.toml
 ```
 codepoint/
 ├── CodePointRust/              ★ 2.0 全 Rust 版（主线，独立项目）
-│   ├── Cargo.toml / Cargo.lock Rust 依赖与版本（当前 2.1.1）
+│   ├── Cargo.toml / Cargo.lock Rust 依赖与版本（当前 2.1.2）
 │   ├── build.rs                Windows 资源（图标 / 版本信息）
 │   ├── README.md               2.0 构建与使用、各版本变更记录
 │   ├── defaults.json           默认配置
