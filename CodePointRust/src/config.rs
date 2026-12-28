@@ -53,8 +53,6 @@ impl Settings {
             legacy.as_path()
         };
         if let Ok(mut imported) = Self::read(source) {
-            // Older profiles can already use F3/F4 inside their editor.
-            settings.set("capture_keys_enabled", false);
             settings.merge(&mut imported);
         }
         settings
@@ -261,11 +259,42 @@ mod tests {
     }
 
     #[test]
+    fn quick_input_defaults_and_user_overrides() {
+        let mut s = Settings {
+            values: serde_json::from_str(include_str!("../defaults.json")).unwrap(),
+            path: PathBuf::new(),
+        };
+        let rules = s.values["quick_actions"].as_array().unwrap();
+        assert!(s.on("quick_action_enabled"));
+        assert!(rules.iter().all(|r| r["detect_mode"] == "word"));
+        let triggers: Vec<_> = rules.iter().map(|r| r["trigger"].as_str().unwrap()).collect();
+        assert_eq!(triggers, ["if", "ifelse", "while", "case", "///", "fb", "fc", "{if"]);
+        let active: Vec<_> = rules.iter().filter(|r| r["enabled"] == true)
+            .map(|r| r["trigger"].as_str().unwrap()).collect();
+        assert_eq!(active, ["///", "{if"]);
+        let custom = json!([{"trigger":"for","enabled":true,"content":"custom"}]);
+        s.merge(&mut json!({
+            "quick_actions":custom, "translation_engines":["ai","baidu"],
+            "capture_keys_enabled":true, "clipboard_history_hotkey":"Ctrl+Alt+V"
+        }));
+        assert_eq!(s.values["quick_actions"], custom);
+        assert_eq!(s.values["translation_engines"], json!(["ai","baidu"]));
+        assert!(s.on("capture_keys_enabled"));
+        assert_eq!(s.text("clipboard_history_hotkey"), "Ctrl+Alt+V");
+    }
+
+    #[test]
     fn screenshot_defaults_and_legacy_shortcuts() {
         let path =
             std::env::temp_dir().join(format!("CodePoint-capture-{}.json", std::process::id()));
         let fresh = Settings::load(Some(path.clone()));
-        assert_eq!(fresh.text("screenshot_hotkey"), "F1");
+        assert_eq!(fresh.text("toggle_hotkey"), "Ctrl+Alt+M");
+        assert_eq!(fresh.text("clipboard_history_hotkey"), "Alt+V");
+        assert_eq!(fresh.text("screenshot_hotkey"), "Ctrl+Shift+A");
+        assert_eq!(fresh.text("translation_hotkey"), "Ctrl+Shift+D");
+        assert_eq!(fresh.values["translation_engines"], json!(["edge"]));
+        assert_eq!(crate::translate::engine_mask(&fresh), 1 << 3);
+        assert!(!fresh.on("capture_keys_enabled"));
         assert_eq!(
             fresh.text("ocr_engine"),
             if cfg!(rapidocr_bundle) {
@@ -275,6 +304,11 @@ mod tests {
             }
         );
         let keys = crate::hotkey_specs(&fresh).unwrap();
+        assert!((1..=4).all(|id| keys.iter().any(|k| k.0 == id)));
+        assert!(keys.iter().all(|k| k.0 < 6));
+        let mut opt_in = fresh.clone();
+        opt_in.set("capture_keys_enabled", true);
+        let keys = crate::hotkey_specs(&opt_in).unwrap();
         assert!((6..=10).all(|id| keys.iter().any(|k| k.0 == id)));
         fs::write(
             &path,

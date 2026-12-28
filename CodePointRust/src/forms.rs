@@ -226,6 +226,7 @@ const REFRESH: usize = 27;
 const SEARCH: usize = 28;
 const PROGRAMS: usize = 29;
 const CAPTURED: usize = 30;
+const COPY_ONLY: usize = 31;
 
 impl Form {
     fn d(&self, n: i32) -> i32 {
@@ -334,8 +335,9 @@ impl Form {
                 if name.is_empty() && path.is_empty() && title.is_empty() {
                     return Err("请选择程序或填写程序文件名。");
                 }
+                let copy_only = SendMessageW(GetDlgItem(window, COPY_ONLY as i32), BM_GETCHECK, 0, 0) == 1;
                 Ok(
-                    json!({"process_name":name,"path":path,"display_name":value(1).trim(),"window_title":title,"enabled":enabled}),
+                    json!({"process_name":name,"path":path,"display_name":value(1).trim(),"window_title":title,"enabled":enabled,"copy_only":copy_only}),
                 )
             }
             FormKind::Picker => {
@@ -536,6 +538,15 @@ pub unsafe fn show(owner: HWND, kind: FormKind, title: &str, value: &Value) -> O
                 }
             }
             if kind == FormKind::Program {
+                let copy = f.control(
+                    h,
+                    w!("BUTTON"),
+                    COPY_ONLY,
+                    BS_AUTOCHECKBOX as u32,
+                    "仅复制（不模拟按键）",
+                    (199, y, 290, 26),
+                );
+                SendMessageW(copy, BM_SETCHECK, usize::from(value["copy_only"] == true), 0);
                 f.control(
                     h,
                     w!("BUTTON"),

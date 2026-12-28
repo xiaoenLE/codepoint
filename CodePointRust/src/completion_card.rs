@@ -59,6 +59,7 @@ struct Card {
     deadline: Option<Instant>,
     started: Instant,
     hint: String,
+    copy_only: bool,
     caret: Option<(i32, i32, i32)>,
     dragging: bool,
     menu: bool,
@@ -134,7 +135,10 @@ pub fn timeout(settings: &Settings) -> Option<Duration> {
     let seconds = settings.number("ai_card_timeout");
     (seconds > 0.0).then(|| Duration::from_secs_f64(seconds.clamp(1.0, 120.0)))
 }
-fn hint_text(kind: Kind, started: Instant, deadline: Option<Instant>) -> String {
+fn hint_text(kind: Kind, started: Instant, deadline: Option<Instant>, copy_only: bool) -> String {
+    if copy_only && matches!(kind, Kind::Quick(_) | Kind::Ready) {
+        return "Tab 复制 · 原文保留 · Esc 取消".into();
+    }
     match kind {
         Kind::Quick(_) => "Tab 补全 · Esc 取消".into(),
         Kind::Waiting | Kind::Streaming => {
@@ -342,12 +346,14 @@ pub unsafe fn show(target: Focus, text: &str, kind: Kind, settings: &Settings) -
     } else {
         now
     };
-    let hint = hint_text(kind, started, deadline);
+    let copy_only = input::copy_only(settings, target);
+    let hint = hint_text(kind, started, deadline, copy_only);
     let hint_reserve = match kind {
         Kind::Waiting | Kind::Streaming => hint_text(
             kind,
             now.checked_sub(Duration::from_secs(999)).unwrap_or(now),
             None,
+            copy_only,
         ),
         _ => hint.clone(),
     };
@@ -433,6 +439,7 @@ pub unsafe fn show(target: Focus, text: &str, kind: Kind, settings: &Settings) -
         deadline,
         started,
         hint,
+        copy_only,
         caret: at,
         dragging: false,
         menu: false,
@@ -525,7 +532,7 @@ unsafe fn tick(window: HWND) {
     }
     let changed = CARD.with_borrow_mut(|slot| {
         let card = slot.as_mut()?;
-        let next = hint_text(card.kind, card.started, card.deadline);
+        let next = hint_text(card.kind, card.started, card.deadline, card.copy_only);
         if card.hint == next {
             None
         } else {
@@ -552,7 +559,7 @@ unsafe fn menu(window: HWND) {
     if ready {
         AppendMenuW(menu, MF_STRING, 1, w!("复制补全"));
     }
-    if kind == Kind::Ready {
+    if kind == Kind::Ready && !crate::copy_only_target(target) {
         AppendMenuW(menu, MF_STRING, 2, w!("插入补全"));
     }
     AppendMenuW(menu, MF_STRING, 3, w!("关闭"));

@@ -184,25 +184,39 @@ pub unsafe fn context(target: Focus, include_context: bool) -> Context {
         Context::Protected
     }
 }
-thread_local! { static SCOPE:RefCell<Option<(Focus,std::time::Instant,bool)>>=const{RefCell::new(None)}; }
+#[derive(Clone, Copy, Default)]
+struct Scope {
+    allowed: bool,
+    copy_only: bool,
+}
+
+thread_local! { static SCOPE:RefCell<Option<(Focus,std::time::Instant,Scope)>>=const{RefCell::new(None)}; }
 pub fn invalidate_scope() {
     SCOPE.replace(None);
 }
 pub unsafe fn in_scope(settings: &Settings, target: Focus) -> bool {
+    scope(settings, target).allowed
+}
+
+pub unsafe fn copy_only(settings: &Settings, target: Focus) -> bool {
+    scope(settings, target).copy_only
+}
+
+unsafe fn scope(settings: &Settings, target: Focus) -> Scope {
     SCOPE.with_borrow_mut(|cache| {
-        if let Some((last, time, allowed)) = *cache {
+        if let Some((last, time, policy)) = *cache {
             if last == target && time.elapsed().as_millis() < 650 {
-                return allowed;
+                return policy;
             }
         }
-        let allowed = match_scope(settings, target);
-        *cache = Some((target, std::time::Instant::now(), allowed));
-        allowed
+        let policy = match_scope(settings, target);
+        *cache = Some((target, std::time::Instant::now(), policy));
+        policy
     })
 }
-unsafe fn match_scope(settings: &Settings, target: Focus) -> bool {
+unsafe fn match_scope(settings: &Settings, target: Focus) -> Scope {
     if target.pid == 0 || target.pid == GetCurrentProcessId() {
-        return false;
+        return Scope::default();
     }
     let window = crate::win::hwnd(target.window);
     let mut focused_pid = 0;
@@ -212,6 +226,7 @@ unsafe fn match_scope(settings: &Settings, target: Focus) -> bool {
     let title = crate::win::text(window).to_lowercase();
     let mut inspected = false;
     let mut hit = false;
+    let mut copy_only = false;
     for (i, pid) in [target.pid, focused_pid, owner_pid].into_iter().enumerate() {
         if pid == 0 || i > 0 && pid == target.pid || i == 2 && pid == focused_pid {
             continue;
@@ -222,12 +237,17 @@ unsafe fn match_scope(settings: &Settings, target: Focus) -> bool {
         let path = path.to_lowercase();
         let name = path.rsplit('\\').next().unwrap_or("");
         inspected = true;
-        hit = listed_app(settings, name, &path, &title);
-        if hit {
+        let matched = listed_app(settings, name, &path, &title);
+        hit |= matched.is_some();
+        if matched == Some(true) {
+            copy_only = true;
             break;
         }
     }
-    inspected && (hit != (settings.text("match_mode") == "all"))
+    Scope {
+        allowed: inspected && (hit != (settings.text("match_mode") == "all")),
+        copy_only,
+    }
 }
 pub fn configured_scope(settings: &Settings, name: &str, path: &str, title: &str) -> bool {
     let hit = listed_app(
@@ -236,16 +256,16 @@ pub fn configured_scope(settings: &Settings, name: &str, path: &str, title: &str
         &path.to_lowercase(),
         &title.to_lowercase(),
     );
-    hit != (settings.text("match_mode") == "all")
+    hit.is_some() != (settings.text("match_mode") == "all")
 }
-fn listed_app(settings: &Settings, name: &str, path: &str, title: &str) -> bool {
+// None means no matching rule. A copy-only rule wins over broader matching rules.
+fn listed_app(settings: &Settings, name: &str, path: &str, title: &str) -> Option<bool> {
     settings.values["app_items"]
-        .as_array()
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| app_matches(item, name, path, title))
-        })
+        .as_array()?
+        .iter()
+        .filter(|item| app_matches(item, name, path, title))
+        .map(|item| item["copy_only"] == true)
+        .max()
 }
 fn app_matches(item: &serde_json::Value, name: &str, path: &str, title: &str) -> bool {
     let field = |key: &str| item[key].as_str().unwrap_or("").trim().to_lowercase();
@@ -572,12 +592,19 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         let ctrl = key_down(VK_CONTROL);
         let plain = !ctrl && !key_down(VK_MENU) && !key_down(VK_LWIN) && !key_down(VK_RWIN);
         crate::with_settings(|settings| {
-            if !settings.on("global_enabled") || !in_scope(settings, target) {
+            let policy = if settings.on("global_enabled") {
+                scope(settings, target)
+            } else {
+                Scope::default()
+            };
+            if !policy.allowed {
                 typing.buffer.clear();
                 typing.clear_match();
                 return false;
             }
+            let manual = policy.copy_only;
             if ctrl
+                && !manual
                 && key == b'V' as u16
                 && settings.on("enable_clipboard_replace")
                 && !key_down(VK_MENU)
@@ -633,7 +660,9 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 typing.buffer.clear();
                 return false;
             };
-            let rule = punctuation_rule(settings, ch, packet);
+            // Do not swallow a character or intercept a real Ctrl+V when no
+            // synthetic input is allowed for this program.
+            let rule = if manual { None } else { punctuation_rule(settings, ch, packet) };
             let guard = settings.on("smart_guard_compose");
             let ime = if rule.is_some() || guard && settings.on("quick_action_enabled") {
                 ime_state(target, guard)
@@ -662,6 +691,9 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         let trigger = rule["trigger"].as_str().unwrap_or("");
                         let content = rule["content"].as_str().unwrap_or("");
                         let single = rule["detect_mode"] == "char";
+                        if manual && single {
+                            continue;
+                        }
                         if trigger.is_empty()
                             || content.is_empty()
                             || best.is_some_and(|(current, _, _)| current.len() >= trigger.len())
@@ -1060,6 +1092,23 @@ mod interaction_tests {
             typing.push('f');
             assert!(!matches_trigger(&typing.buffer, "if"));
         }
+    }
+
+    #[test]
+    fn copy_only_is_limited_to_matching_enabled_apps() {
+        let s = Settings {
+            values: serde_json::json!({"match_mode":"whitelist","app_items":[
+                {"process_name":"edit.exe"},
+                {"process_name":"edit.exe","window_title":"remote","copy_only":true},
+                {"process_name":"other.exe","copy_only":true,"enabled":false}
+            ]}),
+            path: Default::default(),
+        };
+        assert_eq!(listed_app(&s,"edit.exe","","local"),Some(false));
+        assert_eq!(listed_app(&s,"edit.exe","","remote project"),Some(true));
+        assert_eq!(listed_app(&s,"other.exe","","remote"),None);
+        assert!(configured_scope(&s,"EDIT.EXE","","Remote"));
+        assert!(!configured_scope(&s,"other.exe","",""));
     }
 
     #[test]

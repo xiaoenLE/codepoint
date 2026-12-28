@@ -360,6 +360,7 @@ const COMPLETION_STYLE: u16 = 221;
 const COMPLETION_BACK: u16 = 222;
 const CHECK_UPDATE: u16 = 223;
 const UPDATE_BADGE: u16 = 224;
+const COPY_SNIPPET: u16 = 225;
 const APPLY_CONTROL: u32 = WM_APP + 81;
 const REFRESH_FIELDS: u32 = WM_APP + 82;
 const INVALIDATE_TABLE: u32 = WM_APP + 84;
@@ -629,7 +630,7 @@ impl Dashboard {
     fn cols(&self, width: i32) -> Vec<i32> {
         let content = width.max(self.d(400));
         let first = self.d(60);
-        let action = self.d(78);
+        let action = self.d(if self.page == Page::Snippets { 110 } else { 78 });
         let usable = content - first - action;
         match self.page {
             Page::Rules => vec![0, first, first + usable / 3, content - action, content],
@@ -695,7 +696,7 @@ impl Dashboard {
                     val("trigger"),
                     mode,
                     val("content").lines().next().unwrap_or(""),
-                    "编辑或删除",
+                    "复制、编辑或删除",
                 ],
                 _ => vec![name, name, path, "编辑或删除"],
             };
@@ -1279,6 +1280,11 @@ unsafe fn paint_dashboard(d: &mut Dashboard, dc: HDC, r: RECT) {
                     .filter(|s| !s.is_empty())
                     .or_else(|| item["process_name"].as_str())
                     .unwrap_or("");
+                let name = if item["copy_only"] == true {
+                    format!("{name}  ·  仅复制")
+                } else {
+                    name.to_owned()
+                };
                 let detail = item["path"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -1321,7 +1327,7 @@ unsafe fn paint_dashboard(d: &mut Dashboard, dc: HDC, r: RECT) {
                 label(
                     dc,
                     d.r(x + 57, top + 5, span - 129, 23),
-                    name,
+                    &name,
                     d.fonts.strong,
                     INK,
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
@@ -1375,7 +1381,7 @@ unsafe fn paint_dashboard(d: &mut Dashboard, dc: HDC, r: RECT) {
                 ("剪贴板历史","按热键打开列表。搜索后按 Enter 或双击粘贴，图片和文件也可回贴。"),
                 ("截图与钉图","框选后 Ctrl+L 滚动拼接，Ctrl+P 钉图，Ctrl+S 保存。贴图滚轮缩放，双击恢复原大小。"),
                 ("识字与翻译","Ctrl+O 复制文字，Ctrl+T 文本翻译。选用 OCR.Space 时识字会上传选区。"),
-                ("快捷输入与 AI 补全","补全完成后按 Tab 插入，按 Esc 关闭。两种补全共用外观和插入方式。"),
+                ("快捷输入与 AI 补全","按 Tab 插入，Esc 取消。受限软件可在「适用程序」编辑时勾选「仅复制」，按 Tab 复制后自行粘贴。"),
                 ("配置文件","导入后先预览规则数量。导出的 JSON 不含服务密钥。")
             ].iter().enumerate(){
                 let y=125+i as i32*80;
@@ -1842,15 +1848,13 @@ unsafe fn paint_table_row(
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    let app_name = if val("display_name").is_empty() { val("process_name") } else { val("display_name") };
+    let app_name = if row["copy_only"] == true { format!("{app_name} · 仅复制") } else { app_name.to_owned() };
     let fields: Vec<&str> = match d.page {
         Page::Rules => vec![val("fullwidth"), val("halfwidth")],
         Page::Snippets => vec![val("trigger"), mode, &short],
         _ => vec![
-            if val("display_name").is_empty() {
-                val("process_name")
-            } else {
-                val("display_name")
-            },
+            &app_name,
             if val("path").is_empty() {
                 val("window_title")
             } else {
@@ -1890,6 +1894,12 @@ unsafe fn paint_table_row(
             DT_CENTER | DT_SINGLELINE | DT_VCENTER,
         );
     } else {
+        if d.page == Page::Snippets {
+            let copy = rect(right - d.d(103), mid - d.d(12), d.d(25), d.d(25));
+            round(dc, copy, rgb(226, 248, 240), rgb(226, 248, 240), d.d(8));
+            label(dc, copy, "\u{e8c8}", d.fonts.small_icon, TEAL,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        }
         let edit = rect(right - d.d(71), mid - d.d(12), d.d(25), d.d(25));
         round(dc, edit, SKY, SKY, d.d(8));
         round(dc, del, rgb(255, 235, 239), rgb(255, 235, 239), d.d(8));
@@ -1991,6 +2001,13 @@ unsafe fn edit_row(hwnd: HWND, which: u16, clicked: Option<usize>) {
         return;
     };
     match which {
+        COPY_SNIPPET => {
+            if page == Page::Snippets {
+                if let Some(text) = index.and_then(|i| rows.get(i)).and_then(|r| r["content"].as_str()) {
+                    crate::copy_snippet(&crate::input::preview_text(text));
+                }
+            }
+        }
         RESET => {
             if owner_box(
                 hwnd,
@@ -2570,6 +2587,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                                 && x < right - d.d(44)
                             {
                                 Some(EDIT)
+                            } else if d.page == Page::Snippets
+                                && x >= right - d.d(109)
+                                && x < right - d.d(77)
+                            {
+                                Some(COPY_SNIPPET)
                             } else if d.page == Page::Rules && x >= d.d(57) && x < right - d.d(78)
                                 || head.code == NM_DBLCLK && x >= d.d(57)
                             {

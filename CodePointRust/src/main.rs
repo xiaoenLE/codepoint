@@ -749,6 +749,10 @@ pub fn queue_normalize(target: Focus) -> bool {
 pub unsafe fn copy_text(value: &str) -> bool {
     clipboard::put(host(), &[Entry::text(value)], None)
 }
+unsafe fn copy_only_target(origin: Focus) -> bool {
+    origin.pid != 0 && with_settings(|s| input::copy_only(s, origin)).unwrap_or(true)
+}
+
 unsafe fn history(origin: Focus) {
     let Some(entries) = with_app(|a| {
         a.settings
@@ -758,6 +762,7 @@ unsafe fn history(origin: Focus) {
     .flatten() else {
         return;
     };
+    let origin = if copy_only_target(origin) { Focus::default() } else { origin };
     surface::show_history(entries, origin);
 }
 unsafe fn capture_history(hwnd: HWND) {
@@ -815,7 +820,7 @@ pub unsafe fn history_from_settings() {
 }
 pub unsafe fn paste_history(entry: Entry, origin: Focus) {
     let owner = host();
-    if origin.window == 0 || origin.pid == GetCurrentProcessId() {
+    if origin.window == 0 || origin.pid == GetCurrentProcessId() || copy_only_target(origin) {
         if clipboard::put(owner, &[entry], None) {
             notify("已复制到系统剪贴板。");
         } else {
@@ -902,11 +907,13 @@ unsafe fn read_selection(origin: Focus) {
         SELECTING.store(false, Ordering::Release);
         return;
     };
+    let manual = copy_only_target(origin);
     std::thread::spawn(move || {
         let value = unsafe {
             match input::context(origin, false) {
                 Context::Text { selection, .. } if !selection.trim().is_empty() => Ok(selection),
                 Context::Protected => Err(clipboard::CopyError::FocusChanged),
+                _ if manual => Err(clipboard::CopyError::Denied),
                 _ => {
                     let class = input::class_name(hwnd(origin.control));
                     let root = input::class_name(hwnd(origin.window));
@@ -1046,11 +1053,18 @@ unsafe fn deliver_ocr(destination: OcrDestination, text: &str) {
     }
 }
 
-unsafe fn copy_ocr_text(text: &str) {
+unsafe fn copy_snippet(text: &str) {
+    if text.is_empty() {
+        return;
+    }
     let plain = text.replace("\r\n", "\n").replace('\n', "\r\n");
     if !copy_text(&plain) {
         notify("剪贴板正在使用，请重试复制。");
     }
+}
+
+unsafe fn copy_ocr_text(text: &str) {
+    copy_snippet(text);
 }
 
 unsafe fn request_ocr(destination: OcrDestination) {
@@ -1296,6 +1310,9 @@ unsafe fn drain() {
                 }
                 match result {
                     Ok(text) => open_translation(&text, true, false, origin.window),
+                    Err(clipboard::CopyError::Denied) if copy_only_target(origin) => {
+                        open_translation("", false, false, origin.window)
+                    }
                     Err(clipboard::CopyError::ClipboardUnavailable) => {
                         notify("剪贴板暂时无法安全备份。可用截图识字翻译这段文字。")
                     }
@@ -1384,7 +1401,7 @@ unsafe fn drain() {
                     continue;
                 };
                 match result {
-                    Ok(value) if s.on("ai_card_enabled") => {
+                    Ok(value) if s.on("ai_card_enabled") || input::copy_only(&s, origin) => {
                         if completion_card::show(origin, &value, CompletionKind::Ready, &s) {
                             update(|a| a.pending_ai = Some(value));
                         } else {
@@ -1405,9 +1422,18 @@ unsafe fn drain() {
             }
             Event::Insert(origin, text, erase, as_paste, preserve_shift) => {
                 completion_card::hide_ai();
-                inject(origin, text, erase, as_paste, preserve_shift);
+                if copy_only_target(origin) {
+                    if input::focus() == origin {
+                        copy_snippet(&text);
+                    }
+                } else {
+                    inject(origin, text, erase, as_paste, preserve_shift);
+                }
             }
             Event::Normalize(origin) => {
+                if copy_only_target(origin) {
+                    continue;
+                }
                 let Some((worker, s)) = worker().zip(settings()) else {
                     continue;
                 };
@@ -1418,7 +1444,7 @@ unsafe fn drain() {
                 });
             }
             Event::InsertionFailed => {
-                notify("目标程序未接受输入。若目标程序以管理员身份运行，需以同等权限启动码点助手。")
+                notify("输入未完成，请先检查原文。可在「适用程序」为该程序启用「仅复制」。")
             }
             Event::PasteFailed(error) => {
                 if let Some(message) = error.message() {
