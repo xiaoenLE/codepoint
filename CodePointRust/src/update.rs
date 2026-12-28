@@ -15,6 +15,12 @@ pub struct Latest {
     pub mirror: bool,
 }
 
+impl Latest {
+    pub fn show_badge(&self, ignored: &str) -> bool {
+        self.newer && self.tag != ignored.trim()
+    }
+}
+
 pub fn current() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
@@ -389,6 +395,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(latest.tag, "v3.0.0");
+    }
+
+    #[test]
+    fn badge_only_for_newer_non_ignored_releases() {
+        let feed = "<entry><id>repo/v2.1.4</id></entry>";
+        let latest = parse_atom(feed, "2.1.3").unwrap();
+        assert!(latest.show_badge(""));
+        assert!(latest.show_badge("v2.1.2"));
+        assert!(!latest.show_badge(" v2.1.4 "));
+        assert!(!parse_atom(feed, "2.1.4").unwrap().show_badge(""));
+        assert!(!parse_atom(feed, "2.2.0").unwrap().show_badge(""));
     }
 
     #[test]

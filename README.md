@@ -1,6 +1,6 @@
 # 码点助手（CodePoint）2.1
 
-Windows 10 / 11 x64 原生桌面应用，当前版本 **2.1.2**，源码位于 [`CodePointRust`](CodePointRust)（独立 Rust 项目；`rust-app` 为拆分前的历史源码）。
+Windows 10 / 11 x64 原生桌面应用，当前版本 **2.1.3**，源码位于 [`CodePointRust`](CodePointRust)（独立 Rust 项目；`rust-app` 为拆分前的历史源码）。
 桌面端使用 Rust、Win32 和 WinHTTP，**不需要 Python**。
 1.x（Python + tkinter）已归档，见 [README-1x.md](README-1x.md)。
 
@@ -61,7 +61,7 @@ Windows 10 / 11 x64 原生桌面应用，当前版本 **2.1.2**，源码位于 [
 
 完整版在全新配置中默认选择 RapidOCR。轻量版文件名带 `-Lite`，不内置 RapidOCR 模型，可使用系统 Windows OCR。选择 OCR.Space 会上传选区，使用在线翻译会发送待翻译文字。
 
-从 2.1.0 起，可在「使用帮助」检查更新，或启用启动时检查。手动点击立即显示连接状态和耗时。GitHub 直连失败会尝试 gh-proxy.com，附件下载还可回退到 ghproxy.net。镜像只收到公开的版本查询或下载请求。镜像可能延迟同步，检查结果会标注来源。
+启动时默认静默检查更新，已有配置保留原选择。发现新版时只在左侧「程序列表」旁显示「有新版」。点击标记并确认后才会下载安装。可在「常规设置」关闭静默检查，或在「使用帮助」手动检查更新。手动点击立即显示连接状态和耗时。GitHub 直连失败会尝试 gh-proxy.com，附件下载还可回退到 ghproxy.net。镜像只收到公开的版本查询或下载请求。镜像可能延迟同步，检查结果会标注来源。
 
 同意后下载对应版本，校验 SHA-256 和文件版本，安装后重启。下载期间可以关闭窗口取消。无法直连获取官方摘要时，要求发布者签名清单验证成功。安装前请保存工作。需要 Windows PowerShell 和可写的程序目录。便携版保留原路径和文件名，实际版本以「使用帮助」为准。2.0.x 需手动升级一次。
 
@@ -85,11 +85,11 @@ Windows 10 / 11 x64 原生桌面应用，当前版本 **2.1.2**，源码位于 [
 ### 2.4 命令行参数
 
 ```powershell
-.\CodePoint-2.1.2-Portable-x64.exe --minimized          # 启动后直接收进托盘
-.\CodePoint-2.1.2-Portable-x64.exe --autostart          # 开机自启（按配置决定是否隐藏）
-.\CodePoint-2.1.2-Portable-x64.exe --config D:\cfg      # 指定配置目录
-.\CodePoint-2.1.2-Portable-x64.exe --selftest           # 不挂钩子、不开界面，自检退出码 0 为通过
-.\CodePoint-2.1.2-Portable-x64.exe --preview            # 仅预览界面（不注册钩子/热键）
+.\CodePoint-2.1.3-Portable-x64.exe --minimized          # 启动后直接收进托盘
+.\CodePoint-2.1.3-Portable-x64.exe --autostart          # 开机自启（按配置决定是否隐藏）
+.\CodePoint-2.1.3-Portable-x64.exe --config D:\cfg      # 指定配置目录
+.\CodePoint-2.1.3-Portable-x64.exe --selftest           # 不挂钩子、不开界面，自检退出码 0 为通过
+.\CodePoint-2.1.3-Portable-x64.exe --preview            # 仅预览界面（不注册钩子/热键）
 ```
 
 ---
@@ -175,7 +175,7 @@ cargo test --release --locked --manifest-path CodePointRust/Cargo.toml
 ```
 codepoint/
 ├── CodePointRust/              ★ 2.0 全 Rust 版（主线，独立项目）
-│   ├── Cargo.toml / Cargo.lock Rust 依赖与版本（当前 2.1.2）
+│   ├── Cargo.toml / Cargo.lock Rust 依赖与版本（当前 2.1.3）
 │   ├── build.rs                Windows 资源（图标 / 版本信息）
 │   ├── README.md               2.0 构建与使用、各版本变更记录
 │   ├── defaults.json           默认配置

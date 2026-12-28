@@ -113,7 +113,7 @@ const GENERAL: &[Field] = &[
     Field("enable_auto_startup", "开机启动", Kind::Check),
     Field("start_hidden", "启动时收进托盘", Kind::Check),
     Field("minimize_to_tray", "关闭窗口时收进托盘", Kind::Check),
-    Field("check_update", "启动时检查更新", Kind::Check),
+    Field("check_update", "启动时静默检查更新", Kind::Check),
     Field("global_enabled", "启用码点助手", Kind::Check),
 ];
 const OCR_LABELS: &[&str] = &[
@@ -359,6 +359,7 @@ const OPEN_FOLDER: u16 = 220;
 const COMPLETION_STYLE: u16 = 221;
 const COMPLETION_BACK: u16 = 222;
 const CHECK_UPDATE: u16 = 223;
+const UPDATE_BADGE: u16 = 224;
 const APPLY_CONTROL: u32 = WM_APP + 81;
 const REFRESH_FIELDS: u32 = WM_APP + 82;
 const INVALIDATE_TABLE: u32 = WM_APP + 84;
@@ -907,6 +908,17 @@ pub unsafe fn show() {
 pub fn handle() -> HWND {
     DASH.with_borrow(|d| d.as_ref().map(|d| d.hwnd).unwrap_or(null_mut()))
 }
+pub unsafe fn refresh_update_badge() {
+    // Repaint only the navigation row. Never show a hidden dashboard or rebuild fields.
+    DASH.with(|state| {
+        if let Ok(d) = state.try_borrow() {
+            if let Some(d) = d.as_ref() {
+                InvalidateRect(d.hwnd, &d.r(13, 96, 187, 43), 0);
+            }
+        }
+    });
+}
+
 pub unsafe fn external_update() {
     let Some(s) = crate::settings() else {
         return;
@@ -1048,6 +1060,25 @@ unsafe fn paint_dashboard(d: &mut Dashboard, dc: HDC, r: RECT) {
             if selected { WHITE } else { rgb(202, 216, 236) },
             DT_VCENTER | DT_SINGLELINE,
         );
+        if *page == Page::Home && crate::has_available_update() {
+            let badge = d.r(138, 106, 54, 23);
+            let bg = if d.active_hover == UPDATE_BADGE {
+                rgb(255, 213, 148)
+            } else {
+                rgb(255, 235, 201)
+            };
+            round(dc, badge, bg, bg, d.d(12));
+            label(
+                dc,
+                badge,
+                "有新版",
+                d.fonts.small,
+                rgb(137, 65, 8),
+                DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+            );
+            // Hit testing uses the first match, so the badge precedes the row.
+            d.buttons.push(Hit { id: UPDATE_BADGE, area: badge });
+        }
         d.buttons.push(Hit { id, area });
     }
     let enabled = crate::with_settings(|settings| settings.on("global_enabled")).unwrap_or(false);
@@ -2250,6 +2281,7 @@ unsafe fn command(hwnd: HWND, id: u16) {
     match id {
         HOME_HISTORY => crate::history_from_settings(),
         CHECK_UPDATE => crate::check_update(true),
+        UPDATE_BADGE => crate::open_available_update(),
         HOME_SNIP => {
             ShowWindow(hwnd, SW_HIDE);
             DwmFlush();

@@ -242,6 +242,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn silent_update_check_defaults_on_and_preserves_saved_choices() {
+        let path = std::env::temp_dir()
+            .join(format!("CodePoint-update-{}.json", std::process::id()));
+        let load = || Settings::load(Some(path.clone()));
+        assert!(load().on("check_update"));
+        fs::write(&path, r#"{"ignored_update":"v2.1.1"}"#).unwrap();
+        let mut settings = load();
+        assert!(settings.on("check_update"));
+        for enabled in [true, false] {
+            settings.set("check_update", enabled);
+            settings.save(None).unwrap();
+            settings = load();
+            assert_eq!(settings.on("check_update"), enabled);
+            assert_eq!(settings.text("ignored_update"), "v2.1.1");
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn screenshot_defaults_and_legacy_shortcuts() {
         let path =
             std::env::temp_dir().join(format!("CodePoint-capture-{}.json", std::process::id()));

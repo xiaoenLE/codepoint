@@ -92,6 +92,7 @@ type Worker = (Sender<Event>, usize);
 struct App {
     hwnd: HWND,
     settings: Settings,
+    available_update: Option<update::Latest>,
     sender: Sender<Event>,
     receiver: mpsc::Receiver<Event>,
     hook: HHOOK,
@@ -634,75 +635,98 @@ unsafe fn save_ignored_update(tag: &str) {
         dashboard::external_update();
     }
 }
+pub fn has_available_update() -> bool {
+    with_app(|a| a.available_update.is_some()).unwrap_or(false)
+}
+
+pub unsafe fn open_available_update() {
+    if update::Task::focus_active() {
+        return;
+    }
+    if let Some(latest) = with_app(|a| a.available_update.clone()).flatten() {
+        confirm_update(latest);
+    }
+}
+
 unsafe fn handle_update(manual: bool, result: Result<update::Latest, String>) {
+    if let Ok(latest) = &result {
+        update(|a| {
+            a.available_update = latest
+                .show_badge(a.settings.text("ignored_update"))
+                .then(|| latest.clone());
+        });
+        dashboard::refresh_update_badge();
+    }
+    // A startup check must never create a dialog, activate a window or install.
+    if !manual {
+        return;
+    }
     match result {
-        Ok(latest) if latest.newer => {
-            let ignored =
-                with_settings(|s| s.text("ignored_update").trim().to_owned()).unwrap_or_default();
-            let was_ignored = ignored == latest.tag;
-            if !manual && was_ignored {
-                return;
-            }
-            let text = format!(
-                "发现新版本 {}（当前 {}）。请先保存工作，更新会关闭截图和钉图窗口。\n\n是(Y)：自动下载、校验、安装并重启\n否(N)：忽略此版本，不再提示\n取消：稍后再说",
-                latest.tag,
-                update::current()
-            );
-            match owner_box(
-                host(),
-                "发现新版本",
-                &text,
-                MB_YESNOCANCEL | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
-            ) {
-                IDYES => {
-                    if was_ignored {
-                        save_ignored_update("");
-                    }
-                    if let Some(worker) = worker() {
-                        let Some(task) = update::Task::begin(true, true) else {
-                            return;
-                        };
-                        std::thread::spawn(move || {
-                            let result = update::install(&latest, &task);
-                            post(&worker, Event::Install(task, result));
-                        });
-                    }
-                }
-                IDNO => save_ignored_update(&latest.tag),
-                _ => {}
-            }
-        }
+        Ok(latest) if latest.newer => confirm_update(latest),
         Ok(latest) => {
-            if manual {
-                let text = format!(
-                    "当前版本 {}，{}最新发布 {}。暂无可用更新。",
-                    update::current(),
-                    if latest.mirror {
-                        "镜像显示的"
-                    } else {
-                        "GitHub "
-                    },
-                    latest.tag
-                );
-                owner_box(
-                    host(),
-                    "检查更新",
-                    &text,
-                    MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
-                );
-            }
+            let text = format!(
+                "当前版本 {}，{}最新发布 {}。暂无可用更新。",
+                update::current(),
+                if latest.mirror {
+                    "镜像显示的"
+                } else {
+                    "GitHub "
+                },
+                latest.tag
+            );
+            owner_box(
+                host(),
+                "检查更新",
+                &text,
+                MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+            );
         }
         Err(error) => {
-            if manual {
-                let text = format!("检查更新失败：{error}");
-                owner_box(
-                    host(),
-                    "检查更新",
-                    &text,
-                    MB_OK | MB_ICONWARNING | MB_TOPMOST,
-                );
+            let text = format!("检查更新失败：{error}");
+            owner_box(
+                host(),
+                "检查更新",
+                &text,
+                MB_OK | MB_ICONWARNING | MB_TOPMOST,
+            );
+        }
+    }
+}
+
+unsafe fn confirm_update(latest: update::Latest) {
+    let was_ignored = with_settings(|s| s.text("ignored_update").trim() == latest.tag)
+        .unwrap_or(false);
+    let text = format!(
+        "发现新版本 {}（当前 {}）。请先保存工作，更新会关闭截图和钉图窗口。\n\n是(Y)：自动下载、校验、安装并重启\n否(N)：忽略此版本，不再提示\n取消：稍后再说",
+        latest.tag,
+        update::current()
+    );
+    match owner_box(
+        dashboard::handle(),
+        "发现新版本",
+        &text,
+        MB_YESNOCANCEL | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
+    ) {
+        IDYES => {
+            if was_ignored {
+                save_ignored_update("");
+            }
+            if let Some(worker) = worker() {
+                let Some(task) = update::Task::begin(true, true) else {
+                    return;
+                };
+                std::thread::spawn(move || {
+                    let result = update::install(&latest, &task);
+                    post(&worker, Event::Install(task, result));
+                });
             }
         }
+        IDNO => {
+            save_ignored_update(&latest.tag);
+            update(|a| a.available_update = None);
+            dashboard::refresh_update_badge();
+        }
+        _ => {}
     }
 }
 pub fn quick_hint() {
@@ -1719,6 +1743,7 @@ unsafe fn run(args: &[String]) -> i32 {
     APP.replace(Some(App {
         hwnd,
         settings,
+        available_update: None,
         sender,
         receiver,
         hook: null_mut(),

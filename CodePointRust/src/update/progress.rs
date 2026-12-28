@@ -64,6 +64,15 @@ impl Task {
         s.message = "正在自检，完成后自动重启…".into();
         Ok(())
     }
+    pub unsafe fn focus_active() -> bool {
+        let hwnd = ACTIVE.with_borrow(|slot| slot.as_ref().map(|active| active.hwnd));
+        if let Some(hwnd) = hwnd.filter(|h| !h.is_null()) {
+            foreground(hwnd);
+            return true;
+        }
+        false
+    }
+
     pub unsafe fn begin(manual: bool, install: bool) -> Option<Arc<Self>> {
         let (new, existing) = ACTIVE.with_borrow_mut(|slot| {
             if let Some(active) = slot {
