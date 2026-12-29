@@ -237,7 +237,7 @@ pub(super) unsafe fn begin(hwnd: HWND) {
         return;
     };
     if marked {
-        crate::notify("请先重选未标注的区域，再开始滚动截图。");
+        crate::notify("请先撤销标注，再开始滚动截图。");
         return;
     }
     let (w, h) = (area.right - area.left, area.bottom - area.top);

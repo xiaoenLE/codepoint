@@ -727,9 +727,7 @@ const WM_MOUSELEAVE: u32 = 0x02a3;
 const WIDTHS: [i32; 3] = [2, 4, 7];
 const SWATCHES: [usize; 6] = [0, 3, 2, 1, 5, 4];
 const COLOR_NAMES: [&str; 6] = ["红色", "蓝色", "绿色", "橙色", "白色", "深蓝"];
-const COMMANDS: [(i32, &str, &str); 11] = [
-    (6, "重选", "\u{e72c}"),
-    (7, "全屏  Ctrl+A", "\u{e740}"),
+const COMMANDS: [(i32, &str, &str); 9] = [
     (2, "识字翻译", "\u{e8c1}"),
     (scroll::START, "向下滚动截图  Ctrl+L", ""),
     (COPY_OCR, "识别并复制文字  Ctrl+O", ""),
@@ -1127,7 +1125,7 @@ impl Snip {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         }
-        let commands = self.tool_rect(Action::Run(6));
+        let commands = self.tool_rect(Action::Run(COMMANDS[0].0));
         fill(dc, rect(commands.left - 4, bar.top + 12, 1, 20), BAR_EDGE);
         let active = if self.text_layer.is_some() || copying_ocr() { COPY_OCR } else { 4 };
         for (id, _, icon) in COMMANDS {
@@ -1767,7 +1765,7 @@ fn selection(scene: &Snip, x: i32, y: i32) -> Option<usize> {
     })
 }
 unsafe fn action(hwnd: HWND, button: i32) {
-    if matches!(button, 0 | 2 | 6 | 7 | TEXT_TRANSLATION | scroll::START) {
+    if matches!(button, 0 | 2 | 7 | TEXT_TRANSLATION | scroll::START) {
         SNIP.with_borrow_mut(|s| {
             if let Some(s) = s {
                 s.text_layer = None;
@@ -1786,10 +1784,10 @@ unsafe fn action(hwnd: HWND, button: i32) {
         });
         return;
     }
-    if matches!(button, 6 | 7) {
+    if button == 7 {
         SNIP.with_borrow_mut(|s| {
             if let Some(s) = s {
-                s.choose_region(button == 7);
+                s.choose_region(true);
             }
         });
         if GetCapture() == hwnd {
@@ -1797,9 +1795,7 @@ unsafe fn action(hwnd: HWND, button: i32) {
         }
         crate::cancel_ocr();
         InvalidateRect(hwnd, null(), 0);
-        if button == 7 {
-            finish_auto_ocr();
-        }
+        finish_auto_ocr();
         return;
     }
     if button == 5 {
@@ -2177,8 +2173,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_LBUTTONDBLCLK => {
-            // A quick click following "重选" can still be delivered as a
-            // double-click by Win32. Start the newly intended drag.
             if SNIP.with_borrow(|s| s.as_ref().is_some_and(|s| s.area.is_none())) {
                 return proc(hwnd, WM_LBUTTONDOWN, wp, lp);
             }
@@ -2480,6 +2474,11 @@ unsafe fn pin_menu(hwnd: HWND) {
 }
 unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_NCCALCSIZE if wp != 0 => {
+            DefWindowProcW(hwnd, msg, wp, lp);
+            // Resizing changes both the image scale and the close button position.
+            WVR_REDRAW as LRESULT
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             paint(hwnd, |dc, r| {
