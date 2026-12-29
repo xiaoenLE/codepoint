@@ -3,6 +3,7 @@ mod web;
 use crate::{config::Settings, win::wide};
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     ffi::c_void,
     ptr::{null, null_mut},
     time::{SystemTime, UNIX_EPOCH},
@@ -584,6 +585,22 @@ fn value(v: &Value) -> Result<String, String> {
         .map(str::to_owned)
         .ok_or("没有收到有效译文".into())
 }
+
+fn translation_text(text: &str) -> Cow<'_, str> {
+    let separators = ['_', '-', '＿', '－'];
+    // Split a standalone identifier without rewriting filenames, paths, or prose.
+    if text.contains(separators)
+        && text.starts_with(|ch: char| ch.is_ascii_alphabetic())
+        && text
+            .split(separators)
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    {
+        Cow::Owned(text.replace(separators, " "))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 pub fn translate(
     input: &str,
     engine: usize,
@@ -595,6 +612,8 @@ pub fn translate(
     if text.is_empty() || target == 0 || target >= CODES.len() || source >= CODES.len() {
         return Err("请填写原文并选择目标语言".into());
     }
+    let request_text = translation_text(text);
+    let text = request_text.as_ref();
     let src = CODES[source];
     let dst = CODES[target];
     let mut detected = 0;
@@ -778,6 +797,39 @@ pub fn complete(
         }
     }
     invoke(&format!("{begin}{prefix}{hole}{suffix}{end}"), None)
+}
+
+#[cfg(test)]
+mod translation_tests {
+    use super::*;
+
+    #[test]
+    fn splits_only_standalone_identifiers() {
+        for (input, expected) in [
+            ("default_model_slug", "default model slug"),
+            ("MAX_RETRY_COUNT", "MAX RETRY COUNT"),
+            ("api_v2_endpoint", "api v2 endpoint"),
+            ("default-model-slug", "default model slug"),
+            ("api-v2_endpoint", "api v2 endpoint"),
+            ("default＿model－slug", "default model slug"),
+        ] {
+            assert_eq!(translation_text(input), expected);
+        }
+        for input in [
+            "default model slug",
+            "Use default_model_slug here.",
+            "default_model_slug\nmax_retry_count",
+            "config.default_model_slug",
+            "default-model-slug.json",
+            "https://example.com/default_model_slug",
+            "config/default-model-slug",
+            "--default-model-slug",
+            "default--model",
+            "__init__",
+        ] {
+            assert_eq!(translation_text(input), input);
+        }
+    }
 }
 
 #[cfg(test)]

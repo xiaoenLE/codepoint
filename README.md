@@ -1,4 +1,4 @@
-# CodePoint 2.1.5 · 码点助手
+# CodePoint 2.1.7 · 码点助手
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -10,7 +10,7 @@ The 2.x desktop app uses Rust, Win32, and WinHTTP. It runs without Python. The [
 
 ## Get started
 
-1. Download `CodePoint-2.1.5-Setup-x64.exe` to install the app, or run `CodePoint-2.1.5-Portable-x64.exe` directly. Builds with `-Lite` in the filename omit the RapidOCR models.
+1. Download `CodePoint-2.1.7-Setup-x64.exe` to install the app, or run `CodePoint-2.1.7-Portable-x64.exe` directly. Builds with `-Lite` in the filename omit the RapidOCR models.
 2. Open **Program List** (程序列表), choose **Add program** (+ 添加程序), and select your running editor. Alternatively, switch to the editor and use **Add current program** (加入当前程序).
 3. Type a full-width comma or semicolon in that editor and check the result. You can leave punctuation unchanged in other programs.
 4. Type `///` for a comment header or `{if` for a simulation condition template. Press **Tab** to insert the suggested snippet. Enable more rules under **Quick Input** (快捷输入).
@@ -113,11 +113,11 @@ Optional AI completion rewrites a selection or predicts the next text at the car
 Service keys for Baidu, Azure, AI, and OCR.Space are stored with Windows DPAPI under the current account. Exported JSON includes rules and excludes service keys. You can review the number of rules before importing.
 
 ```powershell
-.\CodePoint-2.1.5-Portable-x64.exe --minimized
-.\CodePoint-2.1.5-Portable-x64.exe --autostart
-.\CodePoint-2.1.5-Portable-x64.exe --config D:\cfg
-.\CodePoint-2.1.5-Portable-x64.exe --selftest
-.\CodePoint-2.1.5-Portable-x64.exe --preview
+.\CodePoint-2.1.7-Portable-x64.exe --minimized
+.\CodePoint-2.1.7-Portable-x64.exe --autostart
+.\CodePoint-2.1.7-Portable-x64.exe --config D:\cfg
+.\CodePoint-2.1.7-Portable-x64.exe --selftest
+.\CodePoint-2.1.7-Portable-x64.exe --preview
 ```
 
 `--minimized` starts in the tray. `--autostart` respects your sign-in visibility setting. `--preview` shows the UI without registering hooks or hotkeys. `--selftest` runs without a visible interface or hooks and returns exit code 0 on success.
@@ -151,7 +151,7 @@ The default toolchain, dependency cache, and build root is `D:\CodePointBuild`. 
 
 ```powershell
 cargo test --release --locked --manifest-path CodePointRust/Cargo.toml
-.\CodePointRust\dist\CodePoint-2.1.5-Portable-x64.exe --selftest
+.\CodePointRust\dist\CodePoint-2.1.7-Portable-x64.exe --selftest
 ```
 
 The executable self-test checks native window construction. Rust screenshot tests use generated images to check cropping, PNG encoding, and local OCR.
